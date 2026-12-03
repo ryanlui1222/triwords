@@ -315,3 +315,29 @@ def today_stats(today):
         ('new_words', 'due_reviews', 'studied_today', 'pending', 'known'),
         row
     ))
+
+def daily_counts(day):
+    """Counts assigned daily words regardless of active/known status."""
+    with connection() as c:
+        rows=c.execute('SELECT language,count(*) FROM daily_lessons WHERE lesson_date=? GROUP BY language',(day,)).fetchall()
+    out={lang:0 for lang in LANGS}
+    for lang,count in rows:
+        if lang in out:out[lang]=int(count)
+    return out
+
+def reserve_daily_dispatch(day,stamp,cooldown_seconds=600):
+    """Atomic cooldown stored in Turso, not a serverless process local variable."""
+    with connection() as c:
+        c.execute('CREATE TABLE IF NOT EXISTS daily_dispatch_guard (lesson_date TEXT PRIMARY KEY,requested_at INTEGER NOT NULL)')
+        rows=c.execute('''
+            INSERT INTO daily_dispatch_guard (lesson_date,requested_at) VALUES (?,?)
+            ON CONFLICT (lesson_date) DO UPDATE SET requested_at=excluded.requested_at
+              WHERE daily_dispatch_guard.requested_at <= ?
+            RETURNING requested_at
+        ''',(day,stamp,stamp-cooldown_seconds)).fetchall()
+        return bool(rows)
+
+def release_daily_dispatch(day,stamp):
+    with connection() as c:
+        c.execute('DELETE FROM daily_dispatch_guard WHERE lesson_date=? AND requested_at=?',(day,stamp))
+

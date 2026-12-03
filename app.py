@@ -8,7 +8,10 @@ import secrets
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
+from urllib.request import Request as UrlRequest, urlopen
+from urllib.error import HTTPError, URLError
+import re
 from zoneinfo import ZoneInfo
 from typing import Literal
 
@@ -301,3 +304,64 @@ def generate_pending(request:Request,_=Depends(auth), __=Depends(ready)):
     try:db.save_ai_completed(completed,expected,current_date())
     except RuntimeError as exc:raise HTTPException(409,str(exc))
     return {'generated':len(ids),'words':[db.get_word(wid,current_date()) for wid in ids]}
+
+@app.post('/api/daily/retry')
+def retry_daily(request:Request,_=Depends(auth), __=Depends(ready)):
+    """Authenticated, same-origin manual workflow dispatch for today's missing lessons only.
+
+    GitHub access token remains in Vercel's server-side environment. A Turso
+    cooldown protects against accidental repeated clicks across cold instances.
+    Returns success only for an accepted dispatch, NEVER for completed generation.
+    """
+    same_origin(request)
+    day = current_date()  # never accept a client-selected date
+    counts = db.daily_counts(day)
+    if all(counts[lang] == 10 for lang in ('en','ja','es')):
+        return {'queued':False,'reason':'complete','date':day,'counts':counts,
+                'message':'今天英、日、西三語都已各有10詞，無需再生成。'}
+    partial = [lang for lang,count in counts.items() if count not in (0,10)]
+    if partial:
+        raise HTTPException(409,'當日詞包有不完整的語言（'+', '.join(partial)+
+                            '），目前的生成器不會覆蓋部分資料，請先檢查 Turso。')
+    token = os.getenv('GITHUB_DISPATCH_TOKEN','').strip()
+    repo = os.getenv('GITHUB_REPOSITORY','').strip()
+    if not token or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo):
+        raise HTTPException(503,'Vercel 尚未正確設定 GITHUB_DISPATCH_TOKEN 和 GITHUB_REPOSITORY')
+    stamp = int(time.time())
+    if not db.reserve_daily_dispatch(day,stamp,cooldown_seconds=600):
+        raise HTTPException(429,'今天的補生成工作在最近10分鐘已提交，請先查看 GitHub Actions 的執行結果。')
+
+    workflow = 'daily-vocabulary.yml'  # fixed allowlisted workflow
+    api_url = f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches'
+    payload = json.dumps({'ref':'main','inputs':{'lesson_date':day}}).encode('utf-8')
+    req = UrlRequest(api_url,data=payload,method='POST',headers={
+        'Authorization':'Bearer '+token,
+        'Accept':'application/vnd.github+json',
+        'X-GitHub-Api-Version':'2022-11-28',
+        'Content-Type':'application/json',
+        'User-Agent':'TriWords-Personal-App',
+    })
+    try:
+        with urlopen(req,timeout=9) as res:
+            status=res.status
+        if status != 204:
+            raise HTTPException(502,f'GitHub 回傳非預期狀態（HTTP {status}）')
+    except HTTPError as exc:
+        # A clear 4xx is known to be rejected, so a corrected token can be retried.
+        if 400 <= exc.code < 500:
+            db.release_daily_dispatch(day,stamp)
+        if exc.code in (401,403):
+            raise HTTPException(502,'GitHub 授權失敗：請確認 Token 有此 Repository 的 Actions（Read and write）權限')
+        if exc.code==404:
+            raise HTTPException(502,'找不到指定的 Repository 或 Workflow；請檢查名稱、權限及 main 分支')
+        if exc.code==422:
+            raise HTTPException(502,'GitHub 不接受此工作流程設定；請確認 workflow_dispatch 與 lesson_date input 已更新')
+        raise HTTPException(502,f'GitHub 無法接受請求（HTTP {exc.code}）')
+    except (URLError,TimeoutError,OSError):
+        # The request may have arrived at GitHub, so retain cooldown on timeout.
+        raise HTTPException(502,'無法確認 GitHub 是否收到請求；請先查看 Actions，勿立即重複點擊。')
+
+    return {'queued':True,'date':day,'counts':counts,
+            'actions_url':f'https://github.com/{repo}/actions/workflows/{workflow}',
+            'message':'已向 GitHub 提交補生成工作；完成與否請在 GitHub Actions 查看。'}
+

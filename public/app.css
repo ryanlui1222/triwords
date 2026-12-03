@@ -15,3 +15,9 @@
 .editor-dialog{max-width:650px;width:calc(100% - 22px);max-height:calc(100dvh - 32px);border:1px solid var(--line);border-radius:18px;padding:23px;background:#fff;color:var(--ink);overflow-y:auto;box-shadow:0 25px 85px #152d2740}.editor-dialog::backdrop{background:rgba(17,27,25,.55)}.editor-danger{border-top:1px solid var(--line);margin-top:22px;padding-top:15px}.editor-buttons{display:flex;gap:9px;flex-wrap:wrap}.editor-buttons button{flex:1;font-size:12px}
 .search-row .check-row{margin:0;white-space:nowrap}.search-row select{flex:1}.list-card .mastery-line{margin:10px 0 4px}.list-card .mastery-track{height:6px}
 @media(max-width:410px){.bottom-nav button{font-size:10px}.nav-symbol{font-size:20px}.pending-item .secondary{padding:8px 10px}.editor-dialog{padding:16px}}
+
+/* TriWords reading reveal and daily workflow control */
+.reading-toggle{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:10px 0 2px}
+.reading-toggle .reading{min-height:0;overflow-wrap:anywhere}
+.daily-retry-tools{display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin:-2px 0 17px}
+.daily-retry-tools .small{flex:1;min-width:190px}
