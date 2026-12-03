@@ -1,6 +1,11 @@
 name: 每日生成三語詞彙
 on:
   workflow_dispatch:
+    inputs:
+      lesson_date:
+        description: '補生成的日期 YYYY-MM-DD（留空則為執行當日）'
+        required: false
+        type: string
   schedule:
     - cron: '0 12,18,22 * * *'
       timezone: 'Asia/Hong_Kong'
@@ -30,4 +35,10 @@ jobs:
           GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL || 'gemini-3.8-flash' }}
           GEMINI_ATTEMPTS_PER_MODEL: '2'
           APP_TIMEZONE: Asia/Hong_Kong
-        run: python generate_daily.py
+          LESSON_DATE: ${{ inputs.lesson_date || '' }}
+        run: |
+          if [ -n "$LESSON_DATE" ]; then
+            python generate_daily.py --date "$LESSON_DATE"
+          else
+            python generate_daily.py
+          fi
