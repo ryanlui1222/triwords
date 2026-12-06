@@ -21,3 +21,13 @@
 .reading-toggle .reading{min-height:0;overflow-wrap:anywhere}
 .daily-retry-tools{display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin:-2px 0 17px}
 .daily-retry-tools .small{flex:1;min-width:190px}
+
+/* Batch vocabulary import: input-only, never calls Gemini by itself. */
+.bulk-import .bulk-textarea{width:100%;box-sizing:border-box;min-height:142px;font-family:inherit;line-height:1.65}
+.bulk-import input[type=file]{display:block;width:100%;font-size:13px;padding:8px 0}
+.bulk-result{border:1px solid var(--line);background:var(--accent-light);border-radius:10px;padding:12px;margin-top:14px;font-size:13px;overflow-wrap:anywhere}
+.bulk-result details{margin-top:8px}.bulk-result ul{padding-left:24px;max-height:200px;overflow:auto}
+
+/* v0.2.3: unobtrusive sync indicator; navigation never waits for the write. */
+.sync-panel{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--line);background:#f1f6f3;color:var(--accent);border-radius:12px;padding:9px 13px;margin:0 0 16px;font-size:12px;line-height:1.5}
+.sync-panel button{font-size:12px;padding:5px 10px;white-space:nowrap}

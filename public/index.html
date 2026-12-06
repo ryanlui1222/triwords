@@ -7,7 +7,7 @@
   <meta name="description" content="每天英語、日語、西班牙語各10個新詞，繁體中文解釋、發音及間隔複習。" />
   <link rel="manifest" href="/static/manifest.webmanifest" />
   <link rel="icon" href="/static/icon-192.png" type="image/png" />
-  <link rel="stylesheet" href="/static/app.css?v=02-retry1" />
+  <link rel="stylesheet" href="/static/app.css?v=023-fast-bulk" />
   <title>三語日課 · TriWords</title>
 </head>
 <body>
@@ -33,6 +33,7 @@
     </header>
     <main class="content">
       <div id="notice" class="notice" hidden role="status"></div>
+      <div id="sync-panel" class="sync-panel" hidden role="status" aria-live="polite"><span id="sync-message"></span><button type="button" id="retry-review-sync" class="outline" data-retry-sync="1" hidden>重試同步</button></div>
       <div id="main-view"></div>
     </main>
     <nav class="bottom-nav" aria-label="主要功能">
@@ -44,6 +45,6 @@
     </nav>
     <dialog id="editor-dialog" class="editor-dialog"><div id="editor-content"></div></dialog>
   </div>
-  <script defer src="/static/app.js?v=02-pronunciation-retry1"></script>
+  <script defer src="/static/app.js?v=023-fast-bulk"></script>
 </body>
 </html>

@@ -89,6 +89,14 @@ class ManualWord(BaseModel):
     level: str = Field(default='',max_length=1000)
     topic: str = Field(default='',max_length=1000)
 
+class BulkWord(BaseModel):
+    language: Literal['en','ja','es']
+    term: str = Field(min_length=1,max_length=120)
+
+class BulkImport(BaseModel):
+    # The 5-word limit applies to Gemini generation, not importing drafts.
+    items: list[BulkWord] = Field(min_length=1,max_length=100)
+
 class WordEdit(BaseModel):
     term: str | None = Field(default=None,min_length=1,max_length=120)
     reading: str | None = Field(default=None,max_length=1000)
@@ -203,6 +211,15 @@ def add_word(data:ManualWord,request:Request,_=Depends(auth), __=Depends(ready))
     except ValueError as exc:
         raise HTTPException(400,str(exc))
     return {'word':db.get_word(word_id,current_date()),'status':status}
+
+@app.post('/api/words/bulk')
+def bulk_words(data:BulkImport,request:Request,_=Depends(auth), __=Depends(ready)):
+    """Import 1–100 language/term pairs into pending only; no Gemini request."""
+    same_origin(request)
+    try:
+        return db.bulk_add_pending([item.model_dump() for item in data.items])
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
 
 @app.patch('/api/words/{word_id}')
 def edit_word(word_id:str,data:WordEdit,request:Request,_=Depends(auth), __=Depends(ready)):

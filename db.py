@@ -199,6 +199,68 @@ def add_manual(lang,term,mode,context='',values=None,today=None):
         if status=='active':start_review(c,wid,today or date.today().isoformat())
     return wid,status
 
+def bulk_add_pending(entries):
+    """Save up to 100 language/term pairs in one transaction, without AI calls.
+
+    Existing and same-import duplicates are reported, not overwritten. Registry
+    and vocabulary writes are both committed or both rolled back on error.
+    Uses grouped SQL to avoid an HTTP round-trip per imported word on Turso.
+    """
+    if not 1 <= len(entries) <= 100:
+        raise ValueError('每次只能匯入1至100個單字')
+    candidates=[];skipped=[];seen=set()
+    base=datetime.now(timezone.utc)
+    for i,item in enumerate(entries,1):
+        lang=item.get('language')
+        term=item.get('term','')
+        if lang not in LANGS or not isinstance(term,str):
+            raise ValueError(f'第{i}行的語言或詞彙無效')
+        term=term.strip()
+        if not term or len(term)>120:
+            raise ValueError(f'第{i}行的單字必須為1至120個字元')
+        normalized=normalize(term)
+        if not normalized:
+            raise ValueError(f'第{i}行的單字不得為空白')
+        key=(lang,normalized)
+        if key in seen:
+            skipped.append({'row':i,'language':lang,'term':term,'reason':'這一批已有相同詞彙'})
+            continue
+        seen.add(key)
+        # Preserve the order of the submitted words for the FIFO five-word AI queue.
+        stamp=(base+timedelta(microseconds=i)).isoformat()
+        candidates.append((i,lang,term,normalized,str(uuid.uuid4()),stamp))
+
+    inserted_ids=set()
+    with connection() as c:
+        # Keep comfortably below older SQLite 999-parameter limits.
+        for offset in range(0,len(candidates),75):
+            group=candidates[offset:offset+75]
+            placeholders=','.join('(?,?,?,?)' for _ in group)
+            sql=('INSERT OR IGNORE INTO term_registry'
+                 '(language,normalized_term,word_id,registered_at) VALUES '
+                 + placeholders + ' RETURNING word_id')
+            params=[]
+            for _,lang,term,norm,wid,stamp in group:
+                params.extend((lang,norm,wid,stamp))
+            inserted_ids.update(row[0] for row in c.execute(sql,params).fetchall())
+
+        additions=[]
+        for i,lang,term,norm,wid,stamp in candidates:
+            if wid in inserted_ids:
+                additions.append((wid,lang,term,*(['']*7),stamp,norm,'manual','pending','',stamp))
+            else:
+                skipped.append({'row':i,'language':lang,'term':term,'reason':'詞庫已有此詞（包括已認識詞）'})
+        columns='id,language,term,reading,part_of_speech,meaning_zh,example,example_zh,level,topic,created_at,normalized_term,source,status,context_sentence,updated_at'
+        for offset in range(0,len(additions),20):
+            group=additions[offset:offset+20]
+            placeholders=','.join('('+','.join('?' for _ in range(16))+')' for _ in group)
+            params=[val for row in group for val in row]
+            c.execute('INSERT INTO vocabulary('+columns+') VALUES '+placeholders,params)
+
+    skipped.sort(key=lambda r:r['row'])
+    return {'added':len(additions),'skipped':len(skipped),
+            'input_count':len(entries),'skipped_items':skipped}
+
 def update_word(wid,values,context=None,activate=False,today=None):
     if set(values)-set(FIELDS):raise ValueError('包含不支援的編輯欄位')
     with connection() as c:
