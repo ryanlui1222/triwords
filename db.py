@@ -84,6 +84,45 @@ def sort_key(lang,term,reading=''):
         else:pieces.append('998'+str(ord(base)).zfill(6))
     return '0'+''.join(pieces)
 
+def _install_sort_schema(c):
+    """Idempotent, bounded DDL, safe for partial v0.2.5 migrations."""
+    columns={r[1] for r in c.execute('PRAGMA table_info(vocabulary)').fetchall()}
+    if 'sort_key' not in columns:
+        try:
+            c.execute("ALTER TABLE vocabulary ADD COLUMN sort_key TEXT NOT NULL DEFAULT ''")
+        except Exception:
+            latest={r[1] for r in c.execute('PRAGMA table_info(vocabulary)').fetchall()}
+            if 'sort_key' not in latest:
+                raise
+    c.execute('CREATE INDEX IF NOT EXISTS idx_vocab_lang_sort ON vocabulary(language,sort_key,id)')
+    c.execute("INSERT OR REPLACE INTO schema_metadata(key,value) VALUES('schema_version','4')")
+
+def _upgrade_from_v024_fast():
+    """Avoid replaying v0.2 legacy DDL or a large backfill for version 3."""
+    with connection() as c:
+        _install_sort_schema(c)
+
+def backfill_sort_keys(batch_size=25):
+    """Backfill one small batch outside HTTP requests (GitHub Action).
+
+    Leaves other columns, review history and scheduling unchanged. May be rerun
+    safely after partial progress or a temporarily interrupted job.
+    """
+    if not 1<=int(batch_size)<=50:
+        raise ValueError('batch_size must be between 1 and 50')
+    with connection() as c:
+        rows=c.execute('SELECT id,language,term,reading FROM vocabulary WHERE sort_key=? ORDER BY id LIMIT ?',('',batch_size)).fetchall()
+        if not rows:
+            return 0
+        clauses=' '.join('WHEN ? THEN ?' for _ in rows)
+        ids=','.join('?' for _ in rows)
+        args=[]
+        for wid,lang,term,reading in rows:
+            args.extend((wid,sort_key(lang,term,reading)))
+        args.extend(wid for wid,*_ in rows)
+        c.execute('UPDATE vocabulary SET sort_key=CASE id '+clauses+' END WHERE id IN ('+ids+')',args)
+        return len(rows)
+
 class DuplicateTerm(ValueError):
     def __init__(self,word_id,term):
         self.word_id=word_id
@@ -139,25 +178,10 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS review_daily_completed (day TEXT NOT NULL,word_id TEXT NOT NULL,reviewed_at TEXT NOT NULL,PRIMARY KEY(day,word_id))")
         c.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES('daily_review_limit','30')")
-        # v0.2.5: persistent sort key for stable server-side alphabet/gojuon paging.
-        # Existing data is backfilled in grouped statements, once only. No review
-        # history or due dates are changed.
-        columns={row[1] for row in c.execute('PRAGMA table_info(vocabulary)').fetchall()}
-        if 'sort_key' not in columns:
-            try:c.execute("ALTER TABLE vocabulary ADD COLUMN sort_key TEXT NOT NULL DEFAULT ''")
-            except Exception:
-                if 'sort_key' not in {row[1] for row in c.execute('PRAGMA table_info(vocabulary)').fetchall()}:raise
-        old_rows=c.execute("SELECT id,language,term,reading FROM vocabulary WHERE sort_key='' ").fetchall()
-        for index in range(0,len(old_rows),150):
-            chunk=old_rows[index:index+150]
-            clauses=','.join('WHEN ? THEN ?' for _ in chunk)
-            where=','.join('?' for _ in chunk)
-            args=[]
-            for wid,lang,term,reading in chunk:args.extend((wid,sort_key(lang,term,reading)))
-            args.extend(wid for wid,*_ in chunk)
-            c.execute('UPDATE vocabulary SET sort_key=CASE id '+clauses+' END WHERE id IN ('+where+')',args)
-        c.execute('CREATE INDEX IF NOT EXISTS idx_vocab_lang_sort ON vocabulary(language,sort_key,id)')
-        c.execute("INSERT OR REPLACE INTO schema_metadata(key,value) VALUES('schema_version','4')")
+        # v0.2.5.1: only install the sort-key column/index during web requests.
+        # Backfilling hundreds/thousands of existing words must NOT occur during
+        # Vercel's request lifecycle; run repair_sort_keys.py using GitHub Actions.
+        _install_sort_schema(c)
     _READY=True
 
 def ensure_ready():
@@ -174,6 +198,7 @@ def ensure_ready():
     with _LOCK:
         if _READY:
             return
+        row = None
         try:
             with connection() as c:
                 row = c.execute(
@@ -191,6 +216,10 @@ def ensure_ready():
             if row and row[0] == '4':
                 _READY = True
                 return
+        if row and row[0] == '3':
+            _upgrade_from_v024_fast()
+            _READY = True
+            return
         init_db()
 
 def reserve(c,lang,term,wid):
