@@ -202,7 +202,8 @@ def init_db():
         c.execute("CREATE INDEX IF NOT EXISTS idx_review_due ON review_progress(due_date,word_id)")
         c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS review_daily_completed (day TEXT NOT NULL,word_id TEXT NOT NULL,reviewed_at TEXT NOT NULL,PRIMARY KEY(day,word_id))")
-        c.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES('daily_review_limit','30')")
+        # Legacy daily_review_limit values, if present, are intentionally ignored.
+        # No new daily cap is created; retain the table for future settings.
         # v0.2.5.1: only install the sort-key column/index during web requests.
         # Backfilling hundreds/thousands of existing words must NOT occur during
         # Vercel's request lifecycle; run repair_sort_keys.py using GitHub Actions.
@@ -286,20 +287,18 @@ def fetch_lesson(day,lang=None):
         if lang:q+=' AND d.language=?';args.append(lang)
         q+=" ORDER BY CASE d.language WHEN 'en' THEN 0 WHEN 'ja' THEN 1 ELSE 2 END,d.ordinal"
         return decorate(dicts(c.execute(q,args)),day)
-def fetch_due(today,lang=None,limit=20):
-    """Bounded page of due words, focus first, preserving each word's due date.
+def fetch_due(today,lang=None,limit=50):
+    """Fetch one page of up to 50 due words, focus first, without daily quota.
 
-    Review quota applies across ALL language filters. A separate completed log
-    counts only scores submitted in the review tab, not today's new-word lesson.
+    Already-reviewed words leave this query naturally because review_word()
+    advances due_date. Keep review_daily_completed for historical statistics only.
     """
     if not 1 <= int(limit) <= 50:raise ValueError('每批複習須為1至50詞')
     with connection() as c:
-        q=(f"WITH quota AS (SELECT MAX(0,COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings WHERE key='daily_review_limit'),30)-"
-           f"(SELECT COUNT(*) FROM review_daily_completed WHERE day=?)) AS remaining) "
-           f"SELECT {QSELECT}{QFROM} WHERE v.status='active' AND v.review_mode!='sleep' AND r.due_date<=?")
-        args=[today,today]
+        q=f"SELECT {QSELECT}{QFROM} WHERE v.status='active' AND v.review_mode!='sleep' AND r.due_date<=?"
+        args=[today]
         if lang:q+=' AND v.language=?';args.append(lang)
-        q+=" ORDER BY CASE v.review_mode WHEN 'focus' THEN 0 ELSE 1 END,r.due_date,v.language,v.term,v.id LIMIT (SELECT MIN(?,remaining) FROM quota)"
+        q+=" ORDER BY CASE v.review_mode WHEN 'focus' THEN 0 ELSE 1 END,r.due_date,v.language,v.term,v.id LIMIT ?"
         args.append(limit)
         return decorate(dicts(c.execute(q,args)),today)
 
@@ -358,19 +357,12 @@ def matching_active_ids(lang=None,query='',starred=False,status='active',review_
     return [r[0] for r in rows]
 
 REVIEW_MODES=('focus','normal','sleep')
-DAILY_REVIEW_LIMITS=(20,30,50)
 
 def get_review_settings(day):
+    """Legacy read-only endpoint: completed count, 50 words per page, no daily cap."""
     with connection() as c:
-        row=c.execute("SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings WHERE key='daily_review_limit'),30), (SELECT count(*) FROM review_daily_completed WHERE day=?)",(day,)).fetchone()
-    limit=int(row[0]);done=int(row[1])
-    return {'daily_review_limit':limit,'review_done_today':done,'review_remaining':max(0,limit-done)}
-
-def set_review_limit(limit):
-    if limit not in DAILY_REVIEW_LIMITS:raise ValueError('每日複習上限僅可選擇20、30或50詞')
-    with connection() as c:
-        c.execute("INSERT INTO app_settings(key,value) VALUES('daily_review_limit',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(limit),))
-    return limit
+        row=c.execute('SELECT count(*) FROM review_daily_completed WHERE day=?',(day,)).fetchone()
+    return {'review_done_today':int(row[0]),'review_batch_size':50}
 
 def set_review_modes_bulk(word_ids,mode,dry_run=False):
     """Atomic, same-mode bulk update. Never alter due_date/review history."""
@@ -645,8 +637,6 @@ def review_word(wid,rating,request_id,today,source='today'):
             eligibility=c.execute('SELECT v.review_mode,r.due_date FROM vocabulary v LEFT JOIN review_progress r ON r.word_id=v.id WHERE v.id=?',(wid,)).fetchone()
             if not eligibility or eligibility[0]=='sleep' or not eligibility[1] or eligibility[1]>today:
                 raise ValueError('此詞彙目前不在可複習清單中')
-            quota=c.execute("SELECT (SELECT COUNT(*) FROM review_daily_completed WHERE day=?), COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings WHERE key='daily_review_limit'),30)",(today,)).fetchone()
-            if quota[0]>=quota[1]:raise ValueError('已達今日複習上限，請明天繼續或前往設定調高上限')
         prev=c.execute('SELECT repetitions,interval_days,ease FROM review_progress WHERE word_id=?',(wid,)).fetchone()
         reps,interval,ease,due=calculate_next(prev,rating,today)
         c.execute('INSERT INTO review_progress(word_id,repetitions,interval_days,ease,due_date,last_reviewed_at) VALUES(?,?,?,?,?,?) ON CONFLICT(word_id) DO UPDATE SET repetitions=excluded.repetitions,interval_days=excluded.interval_days,ease=excluded.ease,due_date=excluded.due_date,last_reviewed_at=excluded.last_reviewed_at',(wid,reps,interval,ease,due,now()))
@@ -656,7 +646,7 @@ def review_word(wid,rating,request_id,today,source='today'):
     return {'word_id':wid,'due_date':due,'interval_days':interval,'duplicate':False}
 
 def today_stats(today):
-    """One remote SQL round trip for dashboard and daily review quota."""
+    """One remote SQL round trip for dashboard and daily review statistics."""
     statement = """
     SELECT
       (SELECT count(*) FROM daily_lessons d JOIN vocabulary v ON v.id=d.word_id
@@ -673,15 +663,13 @@ def today_stats(today):
          WHERE r.due_date<=? AND v.status='active' AND v.review_mode='normal'),
       (SELECT count(*) FROM vocabulary WHERE status='active' AND review_mode='sleep'),
       (SELECT count(*) FROM vocabulary WHERE status='active'),
-      (SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings WHERE key='daily_review_limit'),30)),
       (SELECT count(*) FROM review_daily_completed WHERE day=?)
     """
     with connection() as c:
         row=c.execute(statement, (today,today,today,today,today,today)).fetchone()
     data=dict(zip(('new_words','due_reviews','studied_today','pending','known',
                    'focus_due','normal_due','sleeping','active_total',
-                   'daily_review_limit','review_done_today'),row))
-    data['review_remaining']=max(0,int(data['daily_review_limit'])-int(data['review_done_today']))
+                   'review_done_today'),row))
     return data
 
 def daily_counts(day):

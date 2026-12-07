@@ -74,9 +74,6 @@ class Review(BaseModel):
     request_id: str = Field(min_length=1,max_length=120)
     source: Literal['today','review'] = 'today'
 
-class ReviewLimit(BaseModel):
-    limit: Literal[20,30,50]
-
 class BulkReviewMode(BaseModel):
     ids: list[str] = Field(min_length=1,max_length=5000)
     mode: Literal['focus','normal','sleep','known']
@@ -177,7 +174,7 @@ def lesson(date:str|None=None,lang:str|None=None,_=Depends(auth), __=Depends(rea
     return {'date':requested,'words':db.fetch_lesson(requested,lang)}
 
 @app.get('/api/reviews')
-def reviews(lang:str|None=None,limit:int=20,_=Depends(auth), __=Depends(ready)):
+def reviews(lang:str|None=None,limit:int=50,_=Depends(auth), __=Depends(ready)):
     valid_lang(lang)
     if limit<1 or limit>50:raise HTTPException(400,'每批複習須為1至50詞')
     return {'date':current_date(),'words':db.fetch_due(current_date(),lang,limit)}
@@ -203,12 +200,6 @@ def library_selection(lang:str|None=None,q:str='',bookmarked:bool=False,status:s
 
 @app.get('/api/review/settings')
 def review_settings(_=Depends(auth), __=Depends(ready)):
-    return db.get_review_settings(current_date())
-
-@app.post('/api/review/settings')
-def update_review_settings(data:ReviewLimit,request:Request,_=Depends(auth), __=Depends(ready)):
-    same_origin(request)
-    db.set_review_limit(data.limit)
     return db.get_review_settings(current_date())
 
 @app.post('/api/words/review-mode/bulk')
