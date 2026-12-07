@@ -1,6 +1,6 @@
 'use strict';
 // TriWords v0.2: no AI keys in the browser. All writes require a signed login cookie.
-const state={tab:'today',lang:'all',date:'',selected:0,revealed:false,readingRevealed:false,studyComplete:false,words:[],stats:null,q:'',bookmarked:false,page:0,libraryStatus:'active',libraryMode:'all',selectedWordIds:new Set(),bulkMode:'focus',reviewLoading:false,reviewWaitingForSync:false,reviewBatchSize:20,speed:Number(localStorage.getItem('speechSpeed')||'0.88'),editId:null,bulkResult:null};
+const state={tab:'today',lang:'all',date:'',selected:0,revealed:false,readingRevealed:false,studyComplete:false,words:[],stats:null,q:'',bookmarked:false,page:0,libraryStatus:'active',libraryMode:'all',librarySort:'newest',selectedWordIds:new Set(),bulkMode:'focus',reviewLoading:false,reviewWaitingForSync:false,reviewBatchSize:20,speed:Number(localStorage.getItem('speechSpeed')||'0.88'),editId:null,bulkResult:null};
 // In-memory GET cache: avoid repeated network trips when switching tabs.
 const pageCache=new Map();
 let dashboardCache=null;
@@ -142,7 +142,18 @@ function bulkBar(){
  const size=state.selectedWordIds.size;
  const activeHere=state.words.filter(w=>w.status==='active');
  const allPageSelected=activeHere.length>0 && activeHere.every(w=>state.selectedWordIds.has(w.id));
- return `<section class="setting-card bulk-manage"><div class="line-between"><div><h3>批量複習管理</h3><p class="small muted">可跨頁勾選；只有「學習中」單字可以操作。休眠不會凍結到期日及熟習指數。</p></div><strong>${size} 詞已選</strong></div><div class="batch-pick-actions"><button class="outline" data-select-page="1">${allPageSelected?'取消本頁選取':'選取本頁學習中詞'}</button><button class="outline" data-select-filter="1">選取所有符合篩選</button><button class="secondary" data-clear-selection="1">清除選取</button></div><div class="batch-controls"><label>把已勾選詞彙設為 <select id="bulk-review-mode" class="select-input"><option value="focus" ${state.bulkMode==='focus'?'selected':''}>重點複習</option><option value="normal" ${state.bulkMode==='normal'?'selected':''}>一般複習</option><option value="sleep" ${state.bulkMode==='sleep'?'selected':''}>休眠</option><option value="known" ${state.bulkMode==='known'?'selected':''}>已認識（不再複習）</option></select></label><button class="primary" data-apply-review-mode="1" ${size?'':'disabled'}>批量套用（${size}詞）</button></div><div class="focus-only-action"><p class="small muted">快速集中複習：將已勾選詞彙全部設為重點複習，其餘所有學習中詞彙（不限語言或目前篩選）設為休眠；待補全和已認識不會改動。</p><button class="outline wide" data-focus-only="1" ${size?'':'disabled'}>只保留勾選詞彙為重點，其餘全部休眠</button></div></section>`;
+ return `<section class="setting-card bulk-manage"><div class="line-between"><div><h3>批量複習管理</h3><p class="small muted">只會修改勾選的詞彙；全選只作用於目前顯示的這一頁（最多100詞），不會自動更改其他頁。你也可以逐頁勾選。</p></div><strong>${size} 詞已選</strong></div><div class="batch-pick-actions"><button class="outline" data-select-page="1" ${!activeHere.length?'disabled':''}>${allPageSelected?'取消本頁選取':`全選本頁（${activeHere.length}詞）`}</button><button class="secondary" data-clear-selection="1" ${!size?'disabled':''}>清除所有勾選</button></div><div class="batch-controls"><label>將已勾選詞彙設為 <select id="bulk-review-mode" class="select-input"><option value="focus" ${state.bulkMode==='focus'?'selected':''}>重點複習</option><option value="normal" ${state.bulkMode==='normal'?'selected':''}>一般複習</option><option value="sleep" ${state.bulkMode==='sleep'?'selected':''}>休眠</option><option value="known" ${state.bulkMode==='known'?'selected':''}>已認識（不再複習）</option></select></label><button class="primary" data-apply-review-mode="1" ${size?'':'disabled'}>批量套用（${size}詞）</button></div></section>`;
+}
+function librarySortControls(){
+ const options=[
+  ['newest','最新加入優先'],['oldest','最早加入優先'],
+  ['alpha_asc','字母／五十音（A→Z／あ→ん）'],['alpha_desc','字母／五十音（Z→A／ん→あ）'],
+  ['mastery_asc','熟習指數：低→高'],['mastery_desc','熟習指數：高→低'],
+  ['due_asc','下次複習：最早優先'],['due_desc','下次複習：最晚優先'],
+  ['repetitions_asc','複習成功次數：少→多'],['repetitions_desc','複習成功次數：多→少'],
+  ['priority','複習模式：重點→一般→休眠'],
+ ];
+ return `<div class="search-row library-sort-row"><label for="library-sort" class="sort-label">排序方式</label><select id="library-sort" class="select-input">${options.map(([key,label])=>`<option value="${key}" ${state.librarySort===key?'selected':''}>${label}</option>`).join('')}</select><span class="small muted">排序涵蓋全部符合條件的詞彙，再分頁顯示；日語按假名讀音排序。</span></div>`;
 }
 function customPage(){return heading('我的生字','手動保存單字，或存入待補全清單並按鈕生成')+summary()+`<section class="setting-card"><h3>新增生字</h3><form id="custom-form" class="vocab-form"><label>語言<select name="language" class="select-input"><option value="en">英語</option><option value="ja">日語</option><option value="es">西班牙語</option></select></label><label>單字／詞組 <input name="term" required maxlength="120" class="search-input" placeholder="輸入遇上的生字"/></label><label>原句或語境（選填）<textarea name="context_sentence" rows="2" maxlength="1200" placeholder="貼上原句，可讓 AI 更準確理解詞義"></textarea></label><label>錄入方式<select name="mode" id="custom-mode" class="select-input"><option value="ai">AI 補全：先存入我的生字</option><option value="manual">自行填寫：直接加入複習</option></select></label><div id="manual-fields" hidden><label>繁體中文詞義（必填）<textarea name="meaning_zh" rows="2" maxlength="1000"></textarea></label><label>讀音 <input name="reading" maxlength="1000" class="search-input"/></label><label>詞性 <input name="part_of_speech" maxlength="1000" class="search-input"/></label><label>外語例句 <textarea name="example" rows="2" maxlength="1000"></textarea></label><label>例句中譯 <textarea name="example_zh" rows="2" maxlength="1000"></textarea></label><label>程度 <input name="level" maxlength="1000" class="search-input"/></label><label>主題 <input name="topic" maxlength="1000" class="search-input"/></label></div><button class="primary wide" type="submit">儲存生字</button></form></section><section class="setting-card bulk-import"><h3>批量匯入生字</h3><p class="small muted">只需語言及單字。匯入後進入「等待 AI 補全」，不會立即呼叫 Gemini；仍由你手動每次生成最多5詞。</p><form id="bulk-form" class="vocab-form"><label>整批的語言<select name="bulk_language" class="select-input"><option value="en">英語</option><option value="ja">日語</option><option value="es">西班牙語</option><option value="mixed">混合語言（每行指定）</option></select></label><label>每行一詞<textarea name="bulk_text" rows="7" class="bulk-textarea" placeholder="contingent&#10;articulation&#10;epistemology"></textarea></label><p class="small muted">同一語言：每行一個詞。混合語言：例如 en,contingent 或 ja,見合わせる 或 es,aprovechar。可用逗號或 Tab 分隔；CSV 首行 language,term 可直接貼上。</p><label>或上傳 TXT／CSV 檔案<input type="file" id="bulk-file" accept=".txt,.csv,text/plain,text/csv" /></label><button class="primary wide" type="submit">檢查並匯入（最多100詞）</button></form>${state.bulkResult?`<div class="bulk-result" role="status"><strong>上次匯入：新增 ${state.bulkResult.added} 詞，跳過 ${state.bulkResult.skipped} 詞</strong>${state.bulkResult.skipped_items.length?`<details><summary>查看跳過的單字</summary><ul>${state.bulkResult.skipped_items.map(w=>`<li>第${w.row}行 ${esc(w.language)} · ${esc(w.term)}：${esc(w.reason)}</li>`).join('')}</ul></details>`:''}</div>`:''}</section><section class="setting-card"><div class="line-between"><div><h3>等待 AI 補全</h3><p class="small muted">每次只取清單最前面的5個生字；不會自動執行。</p></div><span class="tag">${state.words.length}詞（最多顯示150）</span></div><button class="primary wide" data-generate="1" ${!state.words.length?'disabled':''}>用 Gemini 補全前 ${Math.min(5,state.words.length)} 詞</button><p class="small muted">一次提交最多5詞，可能同時包含三種語言；生成成功後自動加入複習。請檢查 AI 回傳內容。</p>${state.words.length?state.words.map((w,i)=>`<article class="pending-item"><div><span class="small muted">${i<5?'本批':'候補'} · ${esc(langNames[w.language])}</span><strong>${esc(w.term)}</strong>${w.context_sentence?`<div class="small muted">${esc(w.context_sentence)}</div>`:''}</div><button class="secondary" data-edit="${esc(w.id)}">編輯</button></article>`).join(''):'<div class="empty">暫時沒有等待補全的生字。</div>'}</section>`}
 function settingsPage(){return heading('設定','語音及學習方式')+reviewLimitControls()+`<section class="setting-card"><h3>朗讀速度</h3><label for="speech-rate">${state.speed.toFixed(2)}× <span id="speed-label"></span></label><input type="range" id="speech-rate" min="0.65" max="1.2" step="0.05" value="${state.speed}"/><p>使用裝置的系統語音朗讀單字和例句。</p></section><section class="setting-card"><h3>熟習指數說明</h3><p>0–99% 是根據連續成功次數、複習間隔、難易系數和逾期天數估算的啟發式指標，不等於科學校準的記憶概率。標記「已認識」會顯示100%，但只代表你的自行判斷。</p></section><section class="setting-card"><h3>永久防重複</h3><p>詞庫和「已認識」單字會一直保留；單字經過編輯後，舊寫法亦保留在歷史排除清單中，不會被每日產詞重新加入。</p></section><section class="setting-card"><h3>登入安全</h3><p>AI 金鑰只放在 Vercel 和 GitHub 的環境變數；不會送至瀏覽器。</p><button class="outline" data-logout="1">登出</button></section>`}
@@ -152,11 +163,11 @@ function render(){
  const root=$('main-view');
  if(state.tab==='today')root.innerHTML=heading('今日新詞','每日英、日、西各10詞',`<input type="date" class="date-input" id="lesson-date" value="${esc(state.date)}"/>`)+summary()+`<div class="daily-retry-tools"><button type="button" class="outline" data-retry-daily="1">補生成今天缺少的單字</button><span class="small muted">只在今日30詞未齊時向 GitHub 提交補救工作</span></div>`+filters()+cardArea();
  else if(state.tab==='review')root.innerHTML=heading('間隔複習','先複習重點詞；每日有數量上限')+summary()+reviewLimitControls()+filters()+cardArea();
- else if(state.tab==='library')root.innerHTML=heading('詞庫','可跨頁批量標記重點、一般、休眠及已認識')+filters()+`<div class="search-row"><input id="search" class="search-input" value="${esc(state.q)}" placeholder="搜尋詞義或單字"/><button class="outline" data-search="1">搜尋</button></div><div class="search-row"><select id="library-status" class="select-input"><option value="active" ${state.libraryStatus==='active'?'selected':''}>學習中</option><option value="known" ${state.libraryStatus==='known'?'selected':''}>已認識</option><option value="pending" ${state.libraryStatus==='pending'?'selected':''}>待補全</option><option value="all" ${state.libraryStatus==='all'?'selected':''}>全部詞彙</option></select><select id="library-mode" class="select-input"><option value="all" ${state.libraryMode==='all'?'selected':''}>全部複習模式</option><option value="focus" ${state.libraryMode==='focus'?'selected':''}>重點複習</option><option value="normal" ${state.libraryMode==='normal'?'selected':''}>一般複習</option><option value="sleep" ${state.libraryMode==='sleep'?'selected':''}>休眠</option></select><label class="check-row"><input id="star-only" type="checkbox" ${state.bookmarked?'checked':''}/>僅收藏</label></div>`+bulkBar()+libraryItems();
+ else if(state.tab==='library')root.innerHTML=heading('詞庫','可跨頁批量標記重點、一般、休眠及已認識')+filters()+`<div class="search-row"><input id="search" class="search-input" value="${esc(state.q)}" placeholder="搜尋詞義或單字"/><button class="outline" data-search="1">搜尋</button></div><div class="search-row"><select id="library-status" class="select-input"><option value="active" ${state.libraryStatus==='active'?'selected':''}>學習中</option><option value="known" ${state.libraryStatus==='known'?'selected':''}>已認識</option><option value="pending" ${state.libraryStatus==='pending'?'selected':''}>待補全</option><option value="all" ${state.libraryStatus==='all'?'selected':''}>全部詞彙</option></select><select id="library-mode" class="select-input"><option value="all" ${state.libraryMode==='all'?'selected':''}>全部複習模式</option><option value="focus" ${state.libraryMode==='focus'?'selected':''}>重點複習</option><option value="normal" ${state.libraryMode==='normal'?'selected':''}>一般複習</option><option value="sleep" ${state.libraryMode==='sleep'?'selected':''}>休眠</option></select><label class="check-row"><input id="star-only" type="checkbox" ${state.bookmarked?'checked':''}/>僅收藏</label></div>`+librarySortControls()+bulkBar()+libraryItems();
  else if(state.tab==='custom')root.innerHTML=customPage();
  else root.innerHTML=settingsPage();
 }
-function pageCacheKey(){return JSON.stringify([state.tab,state.lang,state.date,state.q,state.bookmarked,state.page,state.libraryStatus,state.libraryMode]);}
+function pageCacheKey(){return JSON.stringify([state.tab,state.lang,state.date,state.q,state.bookmarked,state.page,state.libraryStatus,state.libraryMode,state.librarySort]);}
 function showLoading(){
  document.querySelectorAll('[data-tab]').forEach(n=>n.classList.toggle('active',n.dataset.tab===state.tab));
  $('main-view').innerHTML='<div class="empty" role="status" aria-live="polite">正在載入詞彙…</div>';
@@ -192,7 +203,7 @@ async function reload(){
      const [d,a]=await Promise.all([getDashboard(),api(`/api/reviews?limit=${state.reviewBatchSize}${lang==='all'?'':`&lang=${lang}`}`)]);
      stats=d;words=a.words;
    }else if(tab==='library'){
-     const q=new URLSearchParams({q:state.q,bookmarked:String(state.bookmarked),offset:String(state.page*100),limit:'100',status:state.libraryStatus,mode:state.libraryMode});
+     const q=new URLSearchParams({q:state.q,bookmarked:String(state.bookmarked),offset:String(state.page*100),limit:'100',status:state.libraryStatus,mode:state.libraryMode,sort:state.librarySort});
      if(lang!=='all')q.set('lang',lang);
      words=(await api('/api/library?'+q)).words;
    }else if(tab==='custom'){
@@ -238,30 +249,22 @@ async function fetchMoreReviews(){
  }catch(err){if(token===reviewBatchToken)toast(err.message)}
  finally{if(token===reviewBatchToken){state.reviewLoading=false;render()}}
 }
-function libraryFiltersQuery(){
- const q=new URLSearchParams({q:state.q,bookmarked:String(state.bookmarked),status:state.libraryStatus,mode:state.libraryMode});
- if(state.lang!=='all')q.set('lang',state.lang);
- return q.toString();
-}
-async function applyBulkMode(focusOnly=false){
+async function applyBulkMode(){
  const ids=Array.from(state.selectedWordIds);
- if(!ids.length){toast('請先選取至少一個學習中詞彙');return}
+ if(!ids.length){toast('請先在詞庫勾選學習中的詞彙');return}
  if(reviewOutbox.length){toast('仍有評分尚未同步。請先完成同步，再批量修改狀態。');void flushReviewOutbox();return}
- const endpoint=focusOnly?'/api/words/review-mode/focus-only':'/api/words/review-mode/bulk';
- const request={ids,dry_run:true};if(!focusOnly)request.mode=state.bulkMode;
+ const endpoint='/api/words/review-mode/bulk';
+ const request={ids,mode:state.bulkMode,dry_run:true};
  const preview=await api(endpoint,{method:'POST',body:JSON.stringify(request)});
- const message=focusOnly
-   ?`此操作會把全部 ${preview.active_total} 個學習中詞彙重新分組：
-${preview.focus} 個設為重點，${preview.sleeping} 個設為休眠。
-不會改動已認識或待生成詞彙。
-確認執行？`
-   :`確認把 ${preview.selected} 個詞彙設為「${{focus:'重點複習',normal:'一般複習',sleep:'休眠',known:'已認識'}[state.bulkMode]}」？${state.bulkMode==='known'?'\n標記已認識後不再進入複習，且永遠不會再次生成。':''}`;
+ const labels={focus:'重點複習',normal:'一般複習',sleep:'休眠',known:'已認識'};
+ const message=`確認把勾選的 ${preview.selected} 個詞彙設為「${labels[state.bulkMode]}」？
+ 只有這些被勾選的單字會被修改，未勾選詞彙保持原狀。${state.bulkMode==='known'?'\n已認識詞將退出複習，並永久防止再次生成。':''}`;
  if(!confirm(message))return;
  request.dry_run=false;
  const out=await api(endpoint,{method:'POST',body:JSON.stringify(request)});
  state.selectedWordIds.clear();state.page=0;
  ratedReviewSession.clear();
- toast(focusOnly?`已設定 ${out.focus} 個重點詞，${out.sleeping} 個休眠詞`:`已更新 ${out.selected} 個詞彙`);
+ toast(`已更新 ${out.selected} 個詞彙`);
  await reload();
 }
 function speak(text,lang){if(!('speechSynthesis' in window)){toast('此瀏覽器不支援語音合成');return}window.speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(text);u.lang=speechCodes[lang]||'en-US';u.rate=state.speed;const voices=window.speechSynthesis.getVoices();const v=voices.find(v=>v.lang.toLowerCase()===u.lang.toLowerCase())||voices.find(v=>v.lang.toLowerCase().startsWith(lang));if(v)u.voice=v;window.speechSynthesis.speak(u)}
@@ -274,10 +277,8 @@ async function setKnown(id){if(!confirm('將詞彙標記為已認識？它會退
 async function requeue(id){if(!confirm('將這個詞彙退回「我的生字」待補全？目前的複習排程將重設，歷史紀錄仍保留。'))return;await api(`/api/words/${encodeURIComponent(id)}/requeue`,{method:'POST',body:'{}'});closeEditor();toast('已放回待 AI 補全清單');await reload()}
 $('shell').addEventListener('click',async e=>{const t=e.target.closest('button');if(!t)return;try{
  if(t.dataset.selectPage){const ids=state.words.filter(w=>w.status==='active').map(w=>w.id);const all=ids.length>0 && ids.every(id=>state.selectedWordIds.has(id));for(const id of ids){if(all)state.selectedWordIds.delete(id);else state.selectedWordIds.add(id)}render();return}
- if(t.dataset.selectFilter){const result=await api('/api/library/selection?'+libraryFiltersQuery());for(const id of result.ids)state.selectedWordIds.add(id);toast(`已選取符合篩選的 ${result.count} 個學習中詞彙，可跨頁修改`);render();return}
  if(t.dataset.clearSelection){state.selectedWordIds.clear();render();return}
- if(t.dataset.applyReviewMode){await applyBulkMode(false);return}
- if(t.dataset.focusOnly){await applyBulkMode(true);return}
+ if(t.dataset.applyReviewMode){await applyBulkMode();return}
  if(t.dataset.tab){++reviewBatchToken;state.reviewLoading=false;state.reviewWaitingForSync=false;state.tab=t.dataset.tab;state.lang='all';state.page=0;state.selected=0;state.studyComplete=false;state.revealed=false;state.readingRevealed=false;await reload();return}
  if(t.dataset.lang){state.lang=t.dataset.lang;state.page=0;state.selected=0;state.studyComplete=false;state.revealed=false;state.readingRevealed=false;await reload();return}
  if(t.dataset.move){state.selected+=Number(t.dataset.move);state.revealed=false;state.readingRevealed=false;render();return}
@@ -361,7 +362,7 @@ $('shell').addEventListener('submit',async e=>{if(e.target.id==='bulk-form'){
  if(mode==='manual'){for(const k of ['meaning_zh','reading','part_of_speech','example','example_zh','level','topic'])data[k]=form.elements[k].value.trim()}
  const button=form.querySelector('[type=submit]');button.disabled=true;try{await api('/api/words',{method:'POST',body:JSON.stringify(data)});toast(mode==='ai'?'已加入我的生字，等待手動生成':'已加入詞庫及複習清單');await reload()}catch(err){toast(err.message);button.disabled=false}
  }else if(e.target.id==='edit-form'){e.preventDefault();try{await submitEditor(false)}catch(err){toast(err.message)}}});
-$('shell').addEventListener('change',async e=>{try{if(e.target.id==='review-limit'){const data=await api('/api/review/settings',{method:'POST',body:JSON.stringify({limit:Number(e.target.value)})});invalidateReadCache();state.stats={...(state.stats||{}),...data};toast(`已將每日複習上限調整為${data.daily_review_limit}詞`);await reload();return}if(e.target.id==='bulk-review-mode'){state.bulkMode=e.target.value;return}if(e.target.dataset.selectWord){if(e.target.checked)state.selectedWordIds.add(e.target.dataset.selectWord);else state.selectedWordIds.delete(e.target.dataset.selectWord);render();return}if(e.target.id==='library-mode'){state.libraryMode=e.target.value;state.page=0;await reload();return}if(e.target.id==='lesson-date'){state.date=e.target.value;state.selected=0;state.studyComplete=false;state.revealed=false;state.readingRevealed=false;await reload()}if(e.target.id==='star-only'){state.bookmarked=e.target.checked;state.page=0;await reload()}if(e.target.id==='library-status'){state.libraryStatus=e.target.value;state.page=0;await reload()}if(e.target.id==='custom-mode'){$('manual-fields').hidden=e.target.value!=='manual'}if(e.target.id==='bulk-file' && e.target.files?.length){const file=e.target.files[0];if(file.size>100000){toast('檔案超過100 KB，請拆分後再匯入');return}try{const raw=await file.text();const textarea=e.target.closest('form').elements.bulk_text;textarea.value=raw;toast('已讀取檔案，請確認語言與單字後按「匯入」')}catch{toast('無法讀取檔案')}}}catch(err){toast(err.message)}});
+$('shell').addEventListener('change',async e=>{try{if(e.target.id==='review-limit'){const data=await api('/api/review/settings',{method:'POST',body:JSON.stringify({limit:Number(e.target.value)})});invalidateReadCache();state.stats={...(state.stats||{}),...data};toast(`已將每日複習上限調整為${data.daily_review_limit}詞`);await reload();return}if(e.target.id==='bulk-review-mode'){state.bulkMode=e.target.value;return}if(e.target.dataset.selectWord){if(e.target.checked)state.selectedWordIds.add(e.target.dataset.selectWord);else state.selectedWordIds.delete(e.target.dataset.selectWord);render();return}if(e.target.id==='library-mode'){state.libraryMode=e.target.value;state.page=0;await reload();return}if(e.target.id==='library-sort'){state.librarySort=e.target.value;state.page=0;await reload();return}if(e.target.id==='lesson-date'){state.date=e.target.value;state.selected=0;state.studyComplete=false;state.revealed=false;state.readingRevealed=false;await reload()}if(e.target.id==='star-only'){state.bookmarked=e.target.checked;state.page=0;await reload()}if(e.target.id==='library-status'){state.libraryStatus=e.target.value;state.page=0;await reload()}if(e.target.id==='custom-mode'){$('manual-fields').hidden=e.target.value!=='manual'}if(e.target.id==='bulk-file' && e.target.files?.length){const file=e.target.files[0];if(file.size>100000){toast('檔案超過100 KB，請拆分後再匯入');return}try{const raw=await file.text();const textarea=e.target.closest('form').elements.bulk_text;textarea.value=raw;toast('已讀取檔案，請確認語言與單字後按「匯入」')}catch{toast('無法讀取檔案')}}}catch(err){toast(err.message)}});
 $('shell').addEventListener('input',e=>{if(e.target.id==='speech-rate'){state.speed=Number(e.target.value);localStorage.setItem('speechSpeed',String(state.speed));$('speed-label').textContent=state.speed.toFixed(2)+'×'}});
 $('shell').addEventListener('keydown',async e=>{if(e.target.id==='search'&&e.key==='Enter'){e.preventDefault();state.q=e.target.value.trim();state.page=0;await reload()}});
 init();

@@ -1,5 +1,5 @@
 """Turso/SQLite schema and TriWords v0.2 data operations."""
-import math, os, sqlite3, threading, unicodedata, uuid
+import math, os, re, sqlite3, threading, unicodedata, uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -47,6 +47,43 @@ def connection():
 def now():return datetime.now(timezone.utc).isoformat()
 def normalize(term):return ' '.join(unicodedata.normalize('NFKC',term).casefold().split())
 
+# Stable multilingual sorting. Japanese kanji entries use their kana reading,
+# not their Unicode code point. Kana with dakuten/handakuten follow the base kana;
+# katakana and hiragana share the same gojuon ordering.
+GOJUON='あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわゐゑをん'
+SMALL_KANA=dict(zip('ぁぃぅぇぉゃゅょっゎゕゖ','あいうえおやゆよつわかけ'))
+KANA_RE=re.compile(r'[ぁ-ゟァ-ヿｦ-ﾟ]')
+
+def sort_key(lang,term,reading=''):
+    term=str(term or '').strip()
+    if lang!='ja':
+        # Fold case/diacritics for English and Spanish alphabetical order,
+        # while placing Spanish ñ directly after n.
+        normalized=unicodedata.normalize('NFKC',term).casefold()
+        out=[]
+        for ch in normalized:
+            if ch=='ñ':out.append('n~');continue
+            out.append(''.join(x for x in unicodedata.normalize('NFD',ch) if not unicodedata.combining(x)))
+        return ''.join(out)
+    candidate=str(reading or '').strip()
+    if not KANA_RE.search(candidate):candidate=term
+    if not KANA_RE.search(candidate):
+        # No usable kana reading: show this kanji entry after phonetic entries,
+        # until the user fills the reading in the word editor.
+        return '1'+unicodedata.normalize('NFKC',term).casefold()
+    pieces=[]
+    for ch in unicodedata.normalize('NFKC',candidate):
+        cp=ord(ch)
+        if 0x30a1<=cp<=0x30f6:ch=chr(cp-0x60)
+        decomposed=unicodedata.normalize('NFD',ch)
+        base=SMALL_KANA.get(decomposed[0],decomposed[0]);accents=decomposed[1:]
+        if base in GOJUON:
+            voiced=2 if '\u309a' in accents else 1 if '\u3099' in accents else 0
+            pieces.append(f'{GOJUON.index(base):03d}{voiced}{int(decomposed[0] in SMALL_KANA)}')
+        elif base=='ー':pieces.append('9990')
+        else:pieces.append('998'+str(ord(base)).zfill(6))
+    return '0'+''.join(pieces)
+
 class DuplicateTerm(ValueError):
     def __init__(self,word_id,term):
         self.word_id=word_id
@@ -59,10 +96,10 @@ def init_db():
         for statement in SCHEMA.split(';'):
             if statement.strip():c.execute(statement)
         version=c.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone()
-        if version and version[0]=='3':
+        if version and version[0]=='4':
             _READY=True
             return
-        if not version or version[0] != '2':
+        if not version or version[0] not in ('2','3'):
             columns={row[1] for row in c.execute('PRAGMA table_info(vocabulary)').fetchall()}
             additions={'normalized_term':"TEXT NOT NULL DEFAULT ''",'source':"TEXT NOT NULL DEFAULT 'daily'",'status':"TEXT NOT NULL DEFAULT 'active'",'context_sentence':"TEXT NOT NULL DEFAULT ''",'known_at':"TEXT NOT NULL DEFAULT ''",'updated_at':"TEXT NOT NULL DEFAULT ''"}
             for key,definition in additions.items():
@@ -102,7 +139,25 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS review_daily_completed (day TEXT NOT NULL,word_id TEXT NOT NULL,reviewed_at TEXT NOT NULL,PRIMARY KEY(day,word_id))")
         c.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES('daily_review_limit','30')")
-        c.execute("INSERT OR REPLACE INTO schema_metadata(key,value) VALUES('schema_version','3')")
+        # v0.2.5: persistent sort key for stable server-side alphabet/gojuon paging.
+        # Existing data is backfilled in grouped statements, once only. No review
+        # history or due dates are changed.
+        columns={row[1] for row in c.execute('PRAGMA table_info(vocabulary)').fetchall()}
+        if 'sort_key' not in columns:
+            try:c.execute("ALTER TABLE vocabulary ADD COLUMN sort_key TEXT NOT NULL DEFAULT ''")
+            except Exception:
+                if 'sort_key' not in {row[1] for row in c.execute('PRAGMA table_info(vocabulary)').fetchall()}:raise
+        old_rows=c.execute("SELECT id,language,term,reading FROM vocabulary WHERE sort_key='' ").fetchall()
+        for index in range(0,len(old_rows),150):
+            chunk=old_rows[index:index+150]
+            clauses=','.join('WHEN ? THEN ?' for _ in chunk)
+            where=','.join('?' for _ in chunk)
+            args=[]
+            for wid,lang,term,reading in chunk:args.extend((wid,sort_key(lang,term,reading)))
+            args.extend(wid for wid,*_ in chunk)
+            c.execute('UPDATE vocabulary SET sort_key=CASE id '+clauses+' END WHERE id IN ('+where+')',args)
+        c.execute('CREATE INDEX IF NOT EXISTS idx_vocab_lang_sort ON vocabulary(language,sort_key,id)')
+        c.execute("INSERT OR REPLACE INTO schema_metadata(key,value) VALUES('schema_version','4')")
     _READY=True
 
 def ensure_ready():
@@ -133,7 +188,7 @@ def ensure_ready():
             )):
                 raise
         else:
-            if row and row[0] == '3':
+            if row and row[0] == '4':
                 _READY = True
                 return
         init_db()
@@ -198,12 +253,41 @@ def _library_where(lang=None,query='',starred=False,status='active',review_mode=
     if review_mode!='all':q+=' AND v.status=\'active\' AND v.review_mode=?';args.append(review_mode)
     return q,args
 
-def fetch_library(lang=None,query='',starred=False,limit=100,offset=0,status='active',today=None,review_mode='all'):
+LIBRARY_SORTS={
+    'newest':'v.created_at DESC,v.id DESC',
+    'oldest':'v.created_at ASC,v.id ASC',
+    'alpha_asc':"CASE v.language WHEN 'en' THEN 0 WHEN 'ja' THEN 1 ELSE 2 END,v.sort_key ASC,v.term ASC,v.id ASC",
+    'alpha_desc':"CASE v.language WHEN 'en' THEN 0 WHEN 'ja' THEN 1 ELSE 2 END,v.sort_key DESC,v.term DESC,v.id DESC",
+    'due_asc':"CASE WHEN r.due_date IS NULL THEN 1 ELSE 0 END,r.due_date ASC,v.id ASC",
+    'due_desc':"CASE WHEN r.due_date IS NULL THEN 1 ELSE 0 END,r.due_date DESC,v.id ASC",
+    'repetitions_asc':'COALESCE(r.repetitions,0) ASC,v.created_at DESC,v.id ASC',
+    'repetitions_desc':'COALESCE(r.repetitions,0) DESC,v.created_at DESC,v.id ASC',
+    'priority':"CASE v.review_mode WHEN 'focus' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,v.created_at DESC,v.id ASC",
+}
+
+def mastery_sort_expression():
+    # Matches the heuristic reported on the vocabulary card. Day difference is
+    # integer calendar days, not clock-time; known=100, pending=0.
+    reps='MAX(0,COALESCE(r.repetitions,0))'
+    days='MAX(0,COALESCE(r.interval_days,0))'
+    ease='COALESCE(r.ease,2.5)'
+    overdue="MAX(0,CAST(julianday(?) - julianday(r.due_date) AS INTEGER))"
+    score=f'12*MIN({reps},5)+7*LOG2(1+{days})+6*MAX(0,MIN(1,{ease}-1.8))-MIN(45,{overdue}*2)'
+    return f"CASE WHEN v.status='known' THEN 100 WHEN v.status!='active' OR r.due_date IS NULL THEN 0 ELSE MAX(0,MIN(99,ROUND({score}))) END"
+
+def fetch_library(lang=None,query='',starred=False,limit=100,offset=0,status='active',today=None,review_mode='all',sort='newest'):
+    if sort not in (*LIBRARY_SORTS,'mastery_asc','mastery_desc'):
+        raise ValueError('不支援的詞庫排序方式')
+    day=today or date.today().isoformat()
     with connection() as c:
         clause,args=_library_where(lang,query,starred,status,review_mode)
-        q=f'SELECT {QSELECT}{QFROM}'+clause+' ORDER BY v.created_at DESC,v.term,v.id LIMIT ? OFFSET ?'
+        ordering=LIBRARY_SORTS.get(sort)
+        if sort in ('mastery_asc','mastery_desc'):
+            ordering=mastery_sort_expression()+(' ASC' if sort=='mastery_asc' else ' DESC')+',v.id ASC'
+            args.append(day)
+        q=f'SELECT {QSELECT}{QFROM}'+clause+' ORDER BY '+ordering+' LIMIT ? OFFSET ?'
         args.extend([limit,offset])
-        return decorate(dicts(c.execute(q,args)),today or date.today().isoformat())
+        return decorate(dicts(c.execute(q,args)),day)
 
 def matching_active_ids(lang=None,query='',starred=False,status='active',review_mode='all',max_items=5000):
     with connection() as c:
@@ -251,27 +335,6 @@ def set_review_modes_bulk(word_ids,mode,dry_run=False):
                     c.execute(f"UPDATE vocabulary SET review_mode=?,sleep_started_on=CASE WHEN ?='sleep' THEN CASE WHEN review_mode='sleep' THEN sleep_started_on ELSE ? END ELSE '' END,updated_at=? WHERE id IN {w}",[mode,mode,stamp,stamp,*chunk])
     return {'selected':len(ids),'mode':mode,'dry_run':dry_run}
 
-def keep_selected_focus_rest_sleep(word_ids,dry_run=False):
-    """Global focus-only action: ALL unselected active words sleep, known/pending untouched."""
-    ids=list(dict.fromkeys(word_ids))
-    if not 1<=len(ids)<=5000:raise ValueError('請至少選取1個學習中詞彙（最多5000個）')
-    with connection() as c:
-        valid=0
-        for offset in range(0,len(ids),300):
-            chunk=ids[offset:offset+300]
-            valid+=c.execute("SELECT count(*) FROM vocabulary WHERE status='active' AND id IN ("+','.join('?' for _ in chunk)+')',chunk).fetchone()[0]
-        if valid!=len(ids):raise ValueError('選取清單包含非學習中單字，請重新整理')
-        total=c.execute("SELECT count(*) FROM vocabulary WHERE status='active'").fetchone()[0]
-        if not dry_run:
-            stamp=now()
-            # Set all active vocabulary to sleep, then restore selected to focus.
-            # Prior sleep start is preserved. No review_progress or due_date change.
-            c.execute("UPDATE vocabulary SET review_mode='sleep',sleep_started_on=CASE WHEN review_mode='sleep' THEN sleep_started_on ELSE ? END,updated_at=? WHERE status='active' AND review_mode!='sleep'",(stamp,stamp))
-            for offset in range(0,len(ids),250):
-                chunk=ids[offset:offset+250]
-                c.execute("UPDATE vocabulary SET review_mode='focus',sleep_started_on='',updated_at=? WHERE status='active' AND id IN ("+','.join('?' for _ in chunk)+')',(stamp,*chunk))
-    return {'focus':len(ids),'sleeping':total-len(ids),'active_total':total,'dry_run':dry_run}
-
 def fetch_pending(limit=100):
     with connection() as c:
         return decorate(dicts(c.execute(f"SELECT {QSELECT}{QFROM} WHERE v.status='pending' ORDER BY v.created_at,v.id LIMIT ?",(limit,))),date.today().isoformat())
@@ -298,8 +361,8 @@ def add_manual(lang,term,mode,context='',values=None,today=None):
     with connection() as c:
         norm=reserve(c,lang,term,wid)
         status='pending' if mode=='ai' else 'active'
-        c.execute('INSERT INTO vocabulary(id,language,term,reading,part_of_speech,meaning_zh,example,example_zh,level,topic,created_at,normalized_term,source,status,context_sentence,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-            (wid,lang,*(contents[k] for k in FIELDS),created,norm,'manual',status,context.strip(),created))
+        c.execute('INSERT INTO vocabulary(id,language,term,reading,part_of_speech,meaning_zh,example,example_zh,level,topic,created_at,normalized_term,source,status,context_sentence,updated_at,sort_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (wid,lang,*(contents[k] for k in FIELDS),created,norm,'manual',status,context.strip(),created,sort_key(lang,contents['term'],contents['reading'])))
         if status=='active':start_review(c,wid,today or date.today().isoformat())
     return wid,status
 
@@ -351,13 +414,13 @@ def bulk_add_pending(entries):
         additions=[]
         for i,lang,term,norm,wid,stamp in candidates:
             if wid in inserted_ids:
-                additions.append((wid,lang,term,*(['']*7),stamp,norm,'manual','pending','',stamp))
+                additions.append((wid,lang,term,*(['']*7),stamp,norm,'manual','pending','',stamp,sort_key(lang,term)))
             else:
                 skipped.append({'row':i,'language':lang,'term':term,'reason':'詞庫已有此詞（包括已認識詞）'})
-        columns='id,language,term,reading,part_of_speech,meaning_zh,example,example_zh,level,topic,created_at,normalized_term,source,status,context_sentence,updated_at'
+        columns='id,language,term,reading,part_of_speech,meaning_zh,example,example_zh,level,topic,created_at,normalized_term,source,status,context_sentence,updated_at,sort_key'
         for offset in range(0,len(additions),20):
             group=additions[offset:offset+20]
-            placeholders=','.join('('+','.join('?' for _ in range(16))+')' for _ in group)
+            placeholders=','.join('('+','.join('?' for _ in range(17))+')' for _ in group)
             params=[val for row in group for val in row]
             c.execute('INSERT INTO vocabulary('+columns+') VALUES '+placeholders,params)
 
@@ -368,14 +431,14 @@ def bulk_add_pending(entries):
 def update_word(wid,values,context=None,activate=False,today=None):
     if set(values)-set(FIELDS):raise ValueError('包含不支援的編輯欄位')
     with connection() as c:
-        old=c.execute('SELECT language,term,normalized_term,status,meaning_zh FROM vocabulary WHERE id=?',(wid,)).fetchone()
+        old=c.execute('SELECT language,term,normalized_term,status,meaning_zh,reading FROM vocabulary WHERE id=?',(wid,)).fetchone()
         if not old:raise KeyError('詞彙不存在')
-        lang,term,old_norm,status,old_meaning=old
+        lang,term,old_norm,status,old_meaning,old_reading=old
         new_term=str(values.get('term',term)).strip()
         if not new_term:raise ValueError('單字不得留空')
         norm=normalize(new_term)
         if norm!=old_norm:reserve(c,lang,new_term,wid) # never release old spelling
-        updates={'term':new_term,'normalized_term':norm,'updated_at':now()}
+        updates={'term':new_term,'normalized_term':norm,'updated_at':now(), 'sort_key':sort_key(lang,new_term,values.get('reading',old_reading))}
         updates.update({k:str(v).strip() for k,v in values.items() if k!='term'})
         if context is not None:updates['context_sentence']=context.strip()
         if activate and status=='pending':
@@ -405,8 +468,8 @@ def save_ai_completed(items,expected,day):
         if actual!=expected:raise RuntimeError('生字清單已有變化，請重新整理後再按生成')
         for wid,lang,term in expected:
             d=items[wid]
-            c.execute("UPDATE vocabulary SET reading=?,part_of_speech=?,meaning_zh=?,example=?,example_zh=?,level=?,topic=?,status='active',known_at='',updated_at=? WHERE id=? AND status='pending'",
-                      (d['reading'],d['part_of_speech'],d['meaning_zh'],d['example'],d['example_zh'],d['level'],d['topic'],now(),wid))
+            c.execute("UPDATE vocabulary SET reading=?,part_of_speech=?,meaning_zh=?,example=?,example_zh=?,level=?,topic=?,status='active',known_at='',updated_at=?,sort_key=? WHERE id=? AND status='pending'",
+                      (d['reading'],d['part_of_speech'],d['meaning_zh'],d['example'],d['example_zh'],d['level'],d['topic'],now(),sort_key(lang,term,d['reading']),wid))
             start_review(c,wid,day)
     return len(expected)
 
@@ -418,8 +481,8 @@ def save_daily(day,lang,words):
         if count:raise RuntimeError('該日詞包不完整；為保護既有資料不自動覆蓋')
         for i,w in enumerate(words,1):
             wid=str(uuid.uuid4());norm=reserve(c,lang,w['term'],wid);created=now()
-            c.execute('INSERT INTO vocabulary(id,language,term,reading,part_of_speech,meaning_zh,example,example_zh,level,topic,created_at,normalized_term,source,status,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (wid,lang,*(w[k] for k in FIELDS),created,norm,'daily','active',created))
+            c.execute('INSERT INTO vocabulary(id,language,term,reading,part_of_speech,meaning_zh,example,example_zh,level,topic,created_at,normalized_term,source,status,updated_at,sort_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (wid,lang,*(w[k] for k in FIELDS),created,norm,'daily','active',created,sort_key(lang,w['term'],w['reading'])))
             c.execute('INSERT INTO daily_lessons(lesson_date,language,word_id,ordinal) VALUES(?,?,?,?)',(day,lang,wid,i))
     return 'saved'
 

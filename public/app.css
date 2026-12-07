@@ -52,3 +52,10 @@
 .focus-only-action p{margin-bottom:12px}
 @media(max-width:620px){.extended-stats{grid-template-columns:repeat(3,minmax(0,1fr))}.extended-stats .stat strong{font-size:21px}.batch-controls{grid-template-columns:1fr}.batch-controls .primary{width:100%}.library-term{gap:5px}}
 @media(max-width:390px){.extended-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* v0.2.5: server-ordered lexicon and unambiguous current-page selection. */
+.library-sort-row{align-items:center;flex-wrap:wrap;gap:9px}
+.library-sort-row .sort-label{font-size:13px;font-weight:700;white-space:nowrap}
+.library-sort-row .select-input{flex:1;min-width:235px}
+.library-sort-row .small{flex-basis:100%}
+@media(max-width:420px){.library-sort-row .select-input{min-width:0;width:100%}}

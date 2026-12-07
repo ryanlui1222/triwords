@@ -82,10 +82,6 @@ class BulkReviewMode(BaseModel):
     mode: Literal['focus','normal','sleep','known']
     dry_run: bool = False
 
-class FocusOnly(BaseModel):
-    ids: list[str] = Field(min_length=1,max_length=5000)
-    dry_run: bool = False
-
 class Bookmark(BaseModel):
     enabled: bool
 
@@ -183,13 +179,14 @@ def reviews(lang:str|None=None,limit:int=20,_=Depends(auth), __=Depends(ready)):
     return {'date':current_date(),'words':db.fetch_due(current_date(),lang,limit)}
 
 @app.get('/api/library')
-def library(lang:str|None=None,q:str='',bookmarked:bool=False,limit:int=100,offset:int=0,status:str='active',mode:str='all',_=Depends(auth), __=Depends(ready)):
+def library(lang:str|None=None,q:str='',bookmarked:bool=False,limit:int=100,offset:int=0,status:str='active',mode:str='all',sort:str='newest',_=Depends(auth), __=Depends(ready)):
     valid_lang(lang)
     if len(q)>100: raise HTTPException(400,'搜尋字詞過長')
     if limit<1 or limit>250 or offset<0 or offset>100000: raise HTTPException(400,'分頁參數不正確')
     if status not in ('active','known','pending','all'): raise HTTPException(400,'詞庫狀態不正確')
     if mode not in ('all','normal','focus','sleep'):raise HTTPException(400,'複習模式不正確')
-    return {'words':db.fetch_library(lang,q,bookmarked,limit,offset,status,current_date(),mode)}
+    if sort not in (*db.LIBRARY_SORTS,'mastery_asc','mastery_desc'):raise HTTPException(400,'不支援的詞庫排序方式')
+    return {'words':db.fetch_library(lang,q,bookmarked,limit,offset,status,current_date(),mode,sort)}
 
 @app.get('/api/library/selection')
 def library_selection(lang:str|None=None,q:str='',bookmarked:bool=False,status:str='active',mode:str='all',_=Depends(auth), __=Depends(ready)):
@@ -214,12 +211,6 @@ def update_review_settings(data:ReviewLimit,request:Request,_=Depends(auth), __=
 def bulk_review_mode(data:BulkReviewMode,request:Request,_=Depends(auth), __=Depends(ready)):
     same_origin(request)
     try:return db.set_review_modes_bulk(data.ids,data.mode,data.dry_run)
-    except ValueError as exc:raise HTTPException(400,str(exc))
-
-@app.post('/api/words/review-mode/focus-only')
-def bulk_focus_only(data:FocusOnly,request:Request,_=Depends(auth), __=Depends(ready)):
-    same_origin(request)
-    try:return db.keep_selected_focus_rest_sleep(data.ids,data.dry_run)
     except ValueError as exc:raise HTTPException(400,str(exc))
 
 @app.post('/api/review')
