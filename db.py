@@ -59,31 +59,50 @@ def init_db():
         for statement in SCHEMA.split(';'):
             if statement.strip():c.execute(statement)
         version=c.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone()
-        if version and version[0]=='2':
+        if version and version[0]=='3':
             _READY=True
             return
+        if not version or version[0] != '2':
+            columns={row[1] for row in c.execute('PRAGMA table_info(vocabulary)').fetchall()}
+            additions={'normalized_term':"TEXT NOT NULL DEFAULT ''",'source':"TEXT NOT NULL DEFAULT 'daily'",'status':"TEXT NOT NULL DEFAULT 'active'",'context_sentence':"TEXT NOT NULL DEFAULT ''",'known_at':"TEXT NOT NULL DEFAULT ''",'updated_at':"TEXT NOT NULL DEFAULT ''"}
+            for key,definition in additions.items():
+                if key not in columns:
+                    try:c.execute(f'ALTER TABLE vocabulary ADD COLUMN {key} {definition}')
+                    except Exception:
+                        if key not in {r[1] for r in c.execute('PRAGMA table_info(vocabulary)').fetchall()}:raise
+            legacy=c.execute('SELECT id,language,term,normalized_term FROM vocabulary').fetchall()
+            encountered={}
+            for wid,lang,term,stored in legacy:
+                norm=normalize(term)
+                if not norm:raise RuntimeError(f'資料庫有空白詞彙 {wid}')
+                if (lang,norm) in encountered and encountered[(lang,norm)]!=wid:
+                    raise RuntimeError(f'舊資料存在標準化重複：{lang}/{term}。為保護複習歷史，請人工合併後再升級。')
+                encountered[(lang,norm)]=wid
+                if stored!=norm:c.execute('UPDATE vocabulary SET normalized_term=? WHERE id=?',(norm,wid))
+                existing=c.execute('SELECT word_id FROM term_registry WHERE language=? AND normalized_term=?',(lang,norm)).fetchone()
+                if existing and existing[0]!=wid:raise RuntimeError(f'詞彙保留鍵衝突：{lang}/{term}')
+                c.execute('INSERT OR IGNORE INTO term_registry(language,normalized_term,word_id,registered_at) VALUES(?,?,?,?)',(lang,norm,wid,now()))
+            c.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_vocabulary_norm ON vocabulary(language,normalized_term)')
+            c.execute('CREATE INDEX IF NOT EXISTS idx_vocab_status ON vocabulary(status,created_at)')
+        # v0.2.4: independent review modes, same historical due dates and scoring.
         columns={row[1] for row in c.execute('PRAGMA table_info(vocabulary)').fetchall()}
-        additions={'normalized_term':"TEXT NOT NULL DEFAULT ''",'source':"TEXT NOT NULL DEFAULT 'daily'",'status':"TEXT NOT NULL DEFAULT 'active'",'context_sentence':"TEXT NOT NULL DEFAULT ''",'known_at':"TEXT NOT NULL DEFAULT ''",'updated_at':"TEXT NOT NULL DEFAULT ''"}
-        for key,definition in additions.items():
-            if key not in columns:
-                try:c.execute(f'ALTER TABLE vocabulary ADD COLUMN {key} {definition}')
+        for column,definition in (
+            ('review_mode',"TEXT NOT NULL DEFAULT 'normal' CHECK(review_mode IN ('normal','focus','sleep'))"),
+            ('sleep_started_on',"TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column not in columns:
+                try:
+                    c.execute(f'ALTER TABLE vocabulary ADD COLUMN {column} {definition}')
                 except Exception:
-                    if key not in {r[1] for r in c.execute('PRAGMA table_info(vocabulary)').fetchall()}:raise
-        legacy=c.execute('SELECT id,language,term,normalized_term FROM vocabulary').fetchall()
-        encountered={}
-        for wid,lang,term,stored in legacy:
-            norm=normalize(term)
-            if not norm:raise RuntimeError(f'資料庫有空白詞彙 {wid}')
-            if (lang,norm) in encountered and encountered[(lang,norm)]!=wid:
-                raise RuntimeError(f'舊資料存在標準化重複：{lang}/{term}。為保護複習歷史，請人工合併後再升級。')
-            encountered[(lang,norm)]=wid
-            if stored!=norm:c.execute('UPDATE vocabulary SET normalized_term=? WHERE id=?',(norm,wid))
-            existing=c.execute('SELECT word_id FROM term_registry WHERE language=? AND normalized_term=?',(lang,norm)).fetchone()
-            if existing and existing[0]!=wid:raise RuntimeError(f'詞彙保留鍵衝突：{lang}/{term}')
-            c.execute('INSERT OR IGNORE INTO term_registry(language,normalized_term,word_id,registered_at) VALUES(?,?,?,?)',(lang,norm,wid,now()))
-        c.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_vocabulary_norm ON vocabulary(language,normalized_term)')
-        c.execute('CREATE INDEX IF NOT EXISTS idx_vocab_status ON vocabulary(status,created_at)')
-        c.execute("INSERT OR REPLACE INTO schema_metadata(key,value) VALUES('schema_version','2')")
+                    # Another Vercel instance may have upgraded the column first.
+                    latest={row[1] for row in c.execute('PRAGMA table_info(vocabulary)').fetchall()}
+                    if column not in latest:raise
+        c.execute("CREATE INDEX IF NOT EXISTS idx_vocab_review_mode ON vocabulary(status,review_mode,language)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_review_due ON review_progress(due_date,word_id)")
+        c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS review_daily_completed (day TEXT NOT NULL,word_id TEXT NOT NULL,reviewed_at TEXT NOT NULL,PRIMARY KEY(day,word_id))")
+        c.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES('daily_review_limit','30')")
+        c.execute("INSERT OR REPLACE INTO schema_metadata(key,value) VALUES('schema_version','3')")
     _READY=True
 
 def ensure_ready():
@@ -114,7 +133,7 @@ def ensure_ready():
             )):
                 raise
         else:
-            if row and row[0] == '2':
+            if row and row[0] == '3':
                 _READY = True
                 return
         init_db()
@@ -129,7 +148,7 @@ def reserve(c,lang,term,wid):
     c.execute('INSERT INTO term_registry(language,normalized_term,word_id,registered_at) VALUES(?,?,?,?)',(lang,key,wid,now()))
     return key
 
-WORDS=('id','language','term','reading','part_of_speech','meaning_zh','example','example_zh','level','topic','created_at','source','status','context_sentence','known_at')
+WORDS=('id','language','term','reading','part_of_speech','meaning_zh','example','example_zh','level','topic','created_at','source','status','context_sentence','known_at','review_mode','sleep_started_on')
 COLUMNS=WORDS+('bookmarked','repetitions','interval_days','ease','due_date')
 QSELECT=','.join('v.'+x for x in WORDS)+",CASE WHEN b.word_id IS NULL THEN 0 ELSE 1 END,COALESCE(r.repetitions,0),COALESCE(r.interval_days,0),COALESCE(r.ease,2.5),r.due_date"
 QFROM=' FROM vocabulary v LEFT JOIN bookmarks b ON v.id=b.word_id LEFT JOIN review_progress r ON r.word_id=v.id'
@@ -148,26 +167,111 @@ def decorate(rows,today):
 
 def fetch_lesson(day,lang=None):
     with connection() as c:
-        q=f'SELECT {QSELECT}{QFROM} JOIN daily_lessons d ON d.word_id=v.id WHERE d.lesson_date=? AND v.status=\'active\''
+        q=f"SELECT {QSELECT}{QFROM} JOIN daily_lessons d ON d.word_id=v.id WHERE d.lesson_date=? AND v.status='active' AND v.review_mode!='sleep'"
         args=[day]
         if lang:q+=' AND d.language=?';args.append(lang)
         q+=" ORDER BY CASE d.language WHEN 'en' THEN 0 WHEN 'ja' THEN 1 ELSE 2 END,d.ordinal"
         return decorate(dicts(c.execute(q,args)),day)
-def fetch_due(today,lang=None):
+def fetch_due(today,lang=None,limit=20):
+    """Bounded page of due words, focus first, preserving each word's due date.
+
+    Review quota applies across ALL language filters. A separate completed log
+    counts only scores submitted in the review tab, not today's new-word lesson.
+    """
+    if not 1 <= int(limit) <= 50:raise ValueError('每批複習須為1至50詞')
     with connection() as c:
-        q=f'SELECT {QSELECT}{QFROM} WHERE v.status=\'active\' AND r.due_date<=?';args=[today]
+        q=(f"WITH quota AS (SELECT MAX(0,COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings WHERE key='daily_review_limit'),30)-"
+           f"(SELECT COUNT(*) FROM review_daily_completed WHERE day=?)) AS remaining) "
+           f"SELECT {QSELECT}{QFROM} WHERE v.status='active' AND v.review_mode!='sleep' AND r.due_date<=?")
+        args=[today,today]
         if lang:q+=' AND v.language=?';args.append(lang)
-        q+=' ORDER BY r.due_date,v.language,v.term LIMIT 250'
+        q+=" ORDER BY CASE v.review_mode WHEN 'focus' THEN 0 ELSE 1 END,r.due_date,v.language,v.term,v.id LIMIT (SELECT MIN(?,remaining) FROM quota)"
+        args.append(limit)
         return decorate(dicts(c.execute(q,args)),today)
-def fetch_library(lang=None,query='',starred=False,limit=100,offset=0,status='active',today=None):
+
+def _library_where(lang=None,query='',starred=False,status='active',review_mode='all'):
+    q=' WHERE 1=1';args=[]
+    if status!='all':q+=' AND v.status=?';args.append(status)
+    if lang:q+=' AND v.language=?';args.append(lang)
+    if query:q+=' AND (v.term LIKE ? OR v.meaning_zh LIKE ? OR v.example LIKE ?)';args.extend(['%'+query+'%']*3)
+    if starred:q+=' AND b.word_id IS NOT NULL'
+    if review_mode!='all':q+=' AND v.status=\'active\' AND v.review_mode=?';args.append(review_mode)
+    return q,args
+
+def fetch_library(lang=None,query='',starred=False,limit=100,offset=0,status='active',today=None,review_mode='all'):
     with connection() as c:
-        q=f'SELECT {QSELECT}{QFROM} WHERE 1=1';args=[]
-        if status!='all':q+=' AND v.status=?';args.append(status)
-        if lang:q+=' AND v.language=?';args.append(lang)
-        if query:q+=' AND (v.term LIKE ? OR v.meaning_zh LIKE ? OR v.example LIKE ?)';args.extend(['%'+query+'%']*3)
-        if starred:q+=' AND b.word_id IS NOT NULL'
-        q+=' ORDER BY v.created_at DESC,v.term LIMIT ? OFFSET ?';args.extend([limit,offset])
+        clause,args=_library_where(lang,query,starred,status,review_mode)
+        q=f'SELECT {QSELECT}{QFROM}'+clause+' ORDER BY v.created_at DESC,v.term,v.id LIMIT ? OFFSET ?'
+        args.extend([limit,offset])
         return decorate(dicts(c.execute(q,args)),today or date.today().isoformat())
+
+def matching_active_ids(lang=None,query='',starred=False,status='active',review_mode='all',max_items=5000):
+    with connection() as c:
+        clause,args=_library_where(lang,query,starred,status,review_mode)
+        query_text='SELECT v.id FROM vocabulary v LEFT JOIN bookmarks b ON b.word_id=v.id'+clause+" AND v.status='active' ORDER BY v.created_at DESC,v.id LIMIT ?"
+        rows=c.execute(query_text,(*args,max_items+1)).fetchall()
+    if len(rows)>max_items:raise ValueError(f'符合條件的詞彙超過{max_items}個，請先縮小篩選範圍')
+    return [r[0] for r in rows]
+
+REVIEW_MODES=('focus','normal','sleep')
+DAILY_REVIEW_LIMITS=(20,30,50)
+
+def get_review_settings(day):
+    with connection() as c:
+        row=c.execute("SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings WHERE key='daily_review_limit'),30), (SELECT count(*) FROM review_daily_completed WHERE day=?)",(day,)).fetchone()
+    limit=int(row[0]);done=int(row[1])
+    return {'daily_review_limit':limit,'review_done_today':done,'review_remaining':max(0,limit-done)}
+
+def set_review_limit(limit):
+    if limit not in DAILY_REVIEW_LIMITS:raise ValueError('每日複習上限僅可選擇20、30或50詞')
+    with connection() as c:
+        c.execute("INSERT INTO app_settings(key,value) VALUES('daily_review_limit',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(limit),))
+    return limit
+
+def set_review_modes_bulk(word_ids,mode,dry_run=False):
+    """Atomic, same-mode bulk update. Never alter due_date/review history."""
+    if mode not in (*REVIEW_MODES,'known'):raise ValueError('無效的學習狀態')
+    ids=list(dict.fromkeys(word_ids))
+    if not 1<=len(ids)<=5000:raise ValueError('每次須選取1至5000個詞彙')
+    if any(not isinstance(wid,str) or not (1<=len(wid)<=120) for wid in ids):raise ValueError('詞彙 ID 格式錯誤')
+    with connection() as c:
+        found=[]
+        for offset in range(0,len(ids),300):
+            chunk=ids[offset:offset+300]
+            found.extend(c.execute('SELECT id,status FROM vocabulary WHERE id IN ('+','.join('?' for _ in chunk)+')',chunk).fetchall())
+        if len(found)!=len(ids) or any(status!='active' for _,status in found):
+            raise ValueError('部分單字已刪除、不在學習中或已認識；請重新選擇學習中詞彙')
+        if not dry_run:
+            stamp=now()
+            for offset in range(0,len(ids),250):
+                chunk=ids[offset:offset+250];w='('+','.join('?' for _ in chunk)+')'
+                if mode=='known':
+                    c.execute(f"UPDATE vocabulary SET status='known',known_at=?,updated_at=? WHERE id IN {w}",[stamp,stamp,*chunk])
+                else:
+                    c.execute(f"UPDATE vocabulary SET review_mode=?,sleep_started_on=CASE WHEN ?='sleep' THEN CASE WHEN review_mode='sleep' THEN sleep_started_on ELSE ? END ELSE '' END,updated_at=? WHERE id IN {w}",[mode,mode,stamp,stamp,*chunk])
+    return {'selected':len(ids),'mode':mode,'dry_run':dry_run}
+
+def keep_selected_focus_rest_sleep(word_ids,dry_run=False):
+    """Global focus-only action: ALL unselected active words sleep, known/pending untouched."""
+    ids=list(dict.fromkeys(word_ids))
+    if not 1<=len(ids)<=5000:raise ValueError('請至少選取1個學習中詞彙（最多5000個）')
+    with connection() as c:
+        valid=0
+        for offset in range(0,len(ids),300):
+            chunk=ids[offset:offset+300]
+            valid+=c.execute("SELECT count(*) FROM vocabulary WHERE status='active' AND id IN ("+','.join('?' for _ in chunk)+')',chunk).fetchone()[0]
+        if valid!=len(ids):raise ValueError('選取清單包含非學習中單字，請重新整理')
+        total=c.execute("SELECT count(*) FROM vocabulary WHERE status='active'").fetchone()[0]
+        if not dry_run:
+            stamp=now()
+            # Set all active vocabulary to sleep, then restore selected to focus.
+            # Prior sleep start is preserved. No review_progress or due_date change.
+            c.execute("UPDATE vocabulary SET review_mode='sleep',sleep_started_on=CASE WHEN review_mode='sleep' THEN sleep_started_on ELSE ? END,updated_at=? WHERE status='active' AND review_mode!='sleep'",(stamp,stamp))
+            for offset in range(0,len(ids),250):
+                chunk=ids[offset:offset+250]
+                c.execute("UPDATE vocabulary SET review_mode='focus',sleep_started_on='',updated_at=? WHERE status='active' AND id IN ("+','.join('?' for _ in chunk)+')',(stamp,*chunk))
+    return {'focus':len(ids),'sleeping':total-len(ids),'active_total':total,'dry_run':dry_run}
+
 def fetch_pending(limit=100):
     with connection() as c:
         return decorate(dicts(c.execute(f"SELECT {QSELECT}{QFROM} WHERE v.status='pending' ORDER BY v.created_at,v.id LIMIT ?",(limit,))),date.today().isoformat())
@@ -290,7 +394,7 @@ def mark_known(wid):
 def requeue(wid):
     with connection() as c:
         if not c.execute('SELECT 1 FROM vocabulary WHERE id=?',(wid,)).fetchone():raise KeyError('詞彙不存在')
-        c.execute("UPDATE vocabulary SET status='pending',known_at='',updated_at=? WHERE id=?",(now(),wid))
+        c.execute("UPDATE vocabulary SET status='pending',review_mode='normal',sleep_started_on='',known_at='',updated_at=? WHERE id=?",(now(),wid))
         c.execute('DELETE FROM review_progress WHERE word_id=?',(wid,)) # preserve history for auditing
     return wid
 
@@ -337,8 +441,9 @@ def calculate_next(previous,rating,today):
     else:raise ValueError('未知評分')
     return reps,interval,round(ease,3),(date.fromisoformat(today)+timedelta(days=interval)).isoformat()
 
-def review_word(wid,rating,request_id,today):
+def review_word(wid,rating,request_id,today,source='today'):
     if rating not in ('again','hard','good','easy'):raise ValueError('未知評分')
+    if source not in ('today','review'):raise ValueError('無效的複習來源')
     if not request_id or len(request_id)>120:raise ValueError('request_id 格式不正確')
     with connection() as c:
         row=c.execute('SELECT status FROM vocabulary WHERE id=?',(wid,)).fetchone()
@@ -347,36 +452,48 @@ def review_word(wid,rating,request_id,today):
         if c.execute('SELECT 1 FROM review_history WHERE id=?',(request_id,)).fetchone():
             old=c.execute('SELECT due_date,interval_days FROM review_progress WHERE word_id=?',(wid,)).fetchone()
             return {'word_id':wid,'due_date':old[0] if old else None,'interval_days':old[1] if old else None,'duplicate':True}
+        if source=='review':
+            eligibility=c.execute('SELECT v.review_mode,r.due_date FROM vocabulary v LEFT JOIN review_progress r ON r.word_id=v.id WHERE v.id=?',(wid,)).fetchone()
+            if not eligibility or eligibility[0]=='sleep' or not eligibility[1] or eligibility[1]>today:
+                raise ValueError('此詞彙目前不在可複習清單中')
+            quota=c.execute("SELECT (SELECT COUNT(*) FROM review_daily_completed WHERE day=?), COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings WHERE key='daily_review_limit'),30)",(today,)).fetchone()
+            if quota[0]>=quota[1]:raise ValueError('已達今日複習上限，請明天繼續或前往設定調高上限')
         prev=c.execute('SELECT repetitions,interval_days,ease FROM review_progress WHERE word_id=?',(wid,)).fetchone()
         reps,interval,ease,due=calculate_next(prev,rating,today)
         c.execute('INSERT INTO review_progress(word_id,repetitions,interval_days,ease,due_date,last_reviewed_at) VALUES(?,?,?,?,?,?) ON CONFLICT(word_id) DO UPDATE SET repetitions=excluded.repetitions,interval_days=excluded.interval_days,ease=excluded.ease,due_date=excluded.due_date,last_reviewed_at=excluded.last_reviewed_at',(wid,reps,interval,ease,due,now()))
         c.execute('INSERT INTO review_history(id,word_id,rating,reviewed_at) VALUES(?,?,?,?)',(request_id,wid,rating,now()))
+        if source=='review':
+            c.execute('INSERT OR IGNORE INTO review_daily_completed(day,word_id,reviewed_at) VALUES(?,?,?)',(today,wid,now()))
     return {'word_id':wid,'due_date':due,'interval_days':interval,'duplicate':False}
 
 def today_stats(today):
-    """Return the five dashboard counters with ONE database round-trip.
-
-    Previously these independent COUNT queries were sent as five
-    successive remote requests, which was expensive over Turso HTTP.
-    The SQL subqueries preserve the existing v0.2 semantics.
-    """
+    """One remote SQL round trip for dashboard and daily review quota."""
     statement = """
     SELECT
       (SELECT count(*) FROM daily_lessons d JOIN vocabulary v ON v.id=d.word_id
-         WHERE d.lesson_date=? AND v.status='active'),
+         WHERE d.lesson_date=? AND v.status='active' AND v.review_mode!='sleep'),
       (SELECT count(*) FROM review_progress r JOIN vocabulary v ON v.id=r.word_id
-         WHERE r.due_date<=? AND v.status='active'),
+         WHERE r.due_date<=? AND v.status='active' AND v.review_mode!='sleep'),
       (SELECT count(DISTINCT h.word_id) FROM review_history h
          JOIN daily_lessons d ON d.word_id=h.word_id WHERE d.lesson_date=?),
       (SELECT count(*) FROM vocabulary WHERE status='pending'),
-      (SELECT count(*) FROM vocabulary WHERE status='known')
+      (SELECT count(*) FROM vocabulary WHERE status='known'),
+      (SELECT count(*) FROM review_progress r JOIN vocabulary v ON v.id=r.word_id
+         WHERE r.due_date<=? AND v.status='active' AND v.review_mode='focus'),
+      (SELECT count(*) FROM review_progress r JOIN vocabulary v ON v.id=r.word_id
+         WHERE r.due_date<=? AND v.status='active' AND v.review_mode='normal'),
+      (SELECT count(*) FROM vocabulary WHERE status='active' AND review_mode='sleep'),
+      (SELECT count(*) FROM vocabulary WHERE status='active'),
+      (SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings WHERE key='daily_review_limit'),30)),
+      (SELECT count(*) FROM review_daily_completed WHERE day=?)
     """
     with connection() as c:
-        row = c.execute(statement, (today, today, today)).fetchone()
-    return dict(zip(
-        ('new_words', 'due_reviews', 'studied_today', 'pending', 'known'),
-        row
-    ))
+        row=c.execute(statement, (today,today,today,today,today,today)).fetchone()
+    data=dict(zip(('new_words','due_reviews','studied_today','pending','known',
+                   'focus_due','normal_due','sleeping','active_total',
+                   'daily_review_limit','review_done_today'),row))
+    data['review_remaining']=max(0,int(data['daily_review_limit'])-int(data['review_done_today']))
+    return data
 
 def daily_counts(day):
     """Counts assigned daily words regardless of active/known status."""

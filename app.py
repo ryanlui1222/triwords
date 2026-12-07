@@ -72,6 +72,19 @@ class Review(BaseModel):
     word_id: str
     rating: Literal['again','hard','good','easy']
     request_id: str = Field(min_length=1,max_length=120)
+    source: Literal['today','review'] = 'today'
+
+class ReviewLimit(BaseModel):
+    limit: Literal[20,30,50]
+
+class BulkReviewMode(BaseModel):
+    ids: list[str] = Field(min_length=1,max_length=5000)
+    mode: Literal['focus','normal','sleep','known']
+    dry_run: bool = False
+
+class FocusOnly(BaseModel):
+    ids: list[str] = Field(min_length=1,max_length=5000)
+    dry_run: bool = False
 
 class Bookmark(BaseModel):
     enabled: bool
@@ -164,22 +177,55 @@ def lesson(date:str|None=None,lang:str|None=None,_=Depends(auth), __=Depends(rea
     return {'date':requested,'words':db.fetch_lesson(requested,lang)}
 
 @app.get('/api/reviews')
-def reviews(lang:str|None=None,_=Depends(auth), __=Depends(ready)):
+def reviews(lang:str|None=None,limit:int=20,_=Depends(auth), __=Depends(ready)):
     valid_lang(lang)
-    return {'date':current_date(),'words':db.fetch_due(current_date(),lang)}
+    if limit<1 or limit>50:raise HTTPException(400,'每批複習須為1至50詞')
+    return {'date':current_date(),'words':db.fetch_due(current_date(),lang,limit)}
 
 @app.get('/api/library')
-def library(lang:str|None=None,q:str='',bookmarked:bool=False,limit:int=100,offset:int=0,status:str='active',_=Depends(auth), __=Depends(ready)):
+def library(lang:str|None=None,q:str='',bookmarked:bool=False,limit:int=100,offset:int=0,status:str='active',mode:str='all',_=Depends(auth), __=Depends(ready)):
     valid_lang(lang)
     if len(q)>100: raise HTTPException(400,'搜尋字詞過長')
     if limit<1 or limit>250 or offset<0 or offset>100000: raise HTTPException(400,'分頁參數不正確')
     if status not in ('active','known','pending','all'): raise HTTPException(400,'詞庫狀態不正確')
-    return {'words':db.fetch_library(lang,q,bookmarked,limit,offset,status,current_date())}
+    if mode not in ('all','normal','focus','sleep'):raise HTTPException(400,'複習模式不正確')
+    return {'words':db.fetch_library(lang,q,bookmarked,limit,offset,status,current_date(),mode)}
+
+@app.get('/api/library/selection')
+def library_selection(lang:str|None=None,q:str='',bookmarked:bool=False,status:str='active',mode:str='all',_=Depends(auth), __=Depends(ready)):
+    valid_lang(lang)
+    if len(q)>100 or status not in ('active','known','pending','all') or mode not in ('all','normal','focus','sleep'):
+        raise HTTPException(400,'篩選參數不正確')
+    try:ids=db.matching_active_ids(lang,q,bookmarked,status,mode)
+    except ValueError as exc:raise HTTPException(400,str(exc))
+    return {'ids':ids,'count':len(ids)}
+
+@app.get('/api/review/settings')
+def review_settings(_=Depends(auth), __=Depends(ready)):
+    return db.get_review_settings(current_date())
+
+@app.post('/api/review/settings')
+def update_review_settings(data:ReviewLimit,request:Request,_=Depends(auth), __=Depends(ready)):
+    same_origin(request)
+    db.set_review_limit(data.limit)
+    return db.get_review_settings(current_date())
+
+@app.post('/api/words/review-mode/bulk')
+def bulk_review_mode(data:BulkReviewMode,request:Request,_=Depends(auth), __=Depends(ready)):
+    same_origin(request)
+    try:return db.set_review_modes_bulk(data.ids,data.mode,data.dry_run)
+    except ValueError as exc:raise HTTPException(400,str(exc))
+
+@app.post('/api/words/review-mode/focus-only')
+def bulk_focus_only(data:FocusOnly,request:Request,_=Depends(auth), __=Depends(ready)):
+    same_origin(request)
+    try:return db.keep_selected_focus_rest_sleep(data.ids,data.dry_run)
+    except ValueError as exc:raise HTTPException(400,str(exc))
 
 @app.post('/api/review')
 def review(data:Review,request:Request,_=Depends(auth), __=Depends(ready)):
     same_origin(request)
-    try: return db.review_word(data.word_id,data.rating,data.request_id,current_date())
+    try: return db.review_word(data.word_id,data.rating,data.request_id,current_date(),data.source)
     except KeyError: raise HTTPException(404,'詞彙不存在')
     except ValueError as e: raise HTTPException(400,str(e))
 

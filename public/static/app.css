@@ -31,3 +31,24 @@
 /* v0.2.3: unobtrusive sync indicator; navigation never waits for the write. */
 .sync-panel{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--line);background:#f1f6f3;color:var(--accent);border-radius:12px;padding:9px 13px;margin:0 0 16px;font-size:12px;line-height:1.5}
 .sync-panel button{font-size:12px;padding:5px 10px;white-space:nowrap}
+
+/* v0.2.4 — review modes and cross-page vocabulary management */
+.extended-stats{grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+.extended-stats .stat{padding:12px 6px}
+.extended-stats .stat strong{font-size:22px}
+.library-term{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}
+.library-check{width:19px;height:19px;flex:0 0 19px;accent-color:var(--accent);cursor:pointer}
+.focus-tag{background:#e5f4eb;border-color:#9ccdb5;color:#165c3e}
+.sleep-tag{background:#f1f2f3;border-color:#d3d7d8;color:#5d6769}
+.bulk-manage{padding:17px;margin-bottom:15px}
+.bulk-manage .line-between{align-items:flex-start}
+.bulk-manage .line-between strong{white-space:nowrap;color:var(--accent)}
+.batch-pick-actions{display:flex;flex-wrap:wrap;gap:8px;margin:13px 0}
+.batch-pick-actions button{font-size:12px;padding:8px 11px}
+.batch-controls{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:10px}
+.batch-controls label{display:flex;flex-direction:column;gap:5px;margin:0}
+.batch-controls .primary{white-space:nowrap}
+.focus-only-action{border-top:1px solid var(--line);margin-top:16px;padding-top:13px}
+.focus-only-action p{margin-bottom:12px}
+@media(max-width:620px){.extended-stats{grid-template-columns:repeat(3,minmax(0,1fr))}.extended-stats .stat strong{font-size:21px}.batch-controls{grid-template-columns:1fr}.batch-controls .primary{width:100%}.library-term{gap:5px}}
+@media(max-width:390px){.extended-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
