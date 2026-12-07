@@ -82,6 +82,10 @@ class BulkReviewMode(BaseModel):
     mode: Literal['focus','normal','sleep','known']
     dry_run: bool = False
 
+class BulkWordDelete(BaseModel):
+    ids: list[str] = Field(min_length=1,max_length=500)
+    dry_run: bool = False
+
 class Bookmark(BaseModel):
     enabled: bool
 
@@ -183,7 +187,7 @@ def library(lang:str|None=None,q:str='',bookmarked:bool=False,limit:int=100,offs
     valid_lang(lang)
     if len(q)>100: raise HTTPException(400,'搜尋字詞過長')
     if limit<1 or limit>250 or offset<0 or offset>100000: raise HTTPException(400,'分頁參數不正確')
-    if status not in ('active','known','pending','all'): raise HTTPException(400,'詞庫狀態不正確')
+    if status not in ('active','known','pending','deleted','all'): raise HTTPException(400,'詞庫狀態不正確')
     if mode not in ('all','normal','focus','sleep'):raise HTTPException(400,'複習模式不正確')
     if sort not in (*db.LIBRARY_SORTS,'mastery_asc','mastery_desc'):raise HTTPException(400,'不支援的詞庫排序方式')
     return {'words':db.fetch_library(lang,q,bookmarked,limit,offset,status,current_date(),mode,sort)}
@@ -211,6 +215,18 @@ def update_review_settings(data:ReviewLimit,request:Request,_=Depends(auth), __=
 def bulk_review_mode(data:BulkReviewMode,request:Request,_=Depends(auth), __=Depends(ready)):
     same_origin(request)
     try:return db.set_review_modes_bulk(data.ids,data.mode,data.dry_run)
+    except ValueError as exc:raise HTTPException(400,str(exc))
+
+@app.post('/api/words/delete/bulk')
+def bulk_delete_words(data:BulkWordDelete,request:Request,_=Depends(auth), __=Depends(ready)):
+    same_origin(request)
+    try:return db.delete_words_bulk(data.ids,data.dry_run)
+    except ValueError as exc:raise HTTPException(400,str(exc))
+
+@app.post('/api/words/restore/bulk')
+def bulk_restore_words(data:BulkWordDelete,request:Request,_=Depends(auth), __=Depends(ready)):
+    same_origin(request)
+    try:return db.restore_words_bulk(data.ids,data.dry_run)
     except ValueError as exc:raise HTTPException(400,str(exc))
 
 @app.post('/api/review')

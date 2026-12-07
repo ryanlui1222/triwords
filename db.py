@@ -97,10 +97,31 @@ def _install_sort_schema(c):
     c.execute('CREATE INDEX IF NOT EXISTS idx_vocab_lang_sort ON vocabulary(language,sort_key,id)')
     c.execute("INSERT OR REPLACE INTO schema_metadata(key,value) VALUES('schema_version','4')")
 
+def _install_delete_schema(c):
+    """Small, idempotent v0.2.6 migration; no word-history backfill."""
+    columns={row[1] for row in c.execute('PRAGMA table_info(vocabulary)').fetchall()}
+    for name,definition in (
+        ('deleted_from_status',"TEXT NOT NULL DEFAULT ''"),
+        ('deleted_at',"TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name not in columns:
+            try:c.execute(f'ALTER TABLE vocabulary ADD COLUMN {name} {definition}')
+            except Exception:
+                current={row[1] for row in c.execute('PRAGMA table_info(vocabulary)').fetchall()}
+                if name not in current:raise
+    c.execute("INSERT OR REPLACE INTO schema_metadata(key,value) VALUES('schema_version','5')")
+
+
+def _upgrade_from_v025_fast():
+    """Newer databases already have v0.2.5 schema, add just tombstone columns."""
+    with connection() as c:
+        _install_delete_schema(c)
+
 def _upgrade_from_v024_fast():
     """Avoid replaying v0.2 legacy DDL or a large backfill for version 3."""
     with connection() as c:
         _install_sort_schema(c)
+        _install_delete_schema(c)
 
 def backfill_sort_keys(batch_size=25):
     """Backfill one small batch outside HTTP requests (GitHub Action).
@@ -135,7 +156,11 @@ def init_db():
         for statement in SCHEMA.split(';'):
             if statement.strip():c.execute(statement)
         version=c.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone()
+        if version and version[0]=='5':
+            _READY=True
+            return
         if version and version[0]=='4':
+            _install_delete_schema(c)
             _READY=True
             return
         if not version or version[0] not in ('2','3'):
@@ -182,6 +207,7 @@ def init_db():
         # Backfilling hundreds/thousands of existing words must NOT occur during
         # Vercel's request lifecycle; run repair_sort_keys.py using GitHub Actions.
         _install_sort_schema(c)
+        _install_delete_schema(c)
     _READY=True
 
 def ensure_ready():
@@ -213,9 +239,13 @@ def ensure_ready():
             )):
                 raise
         else:
-            if row and row[0] == '4':
+            if row and row[0] == '5':
                 _READY = True
                 return
+        if row and row[0] == '4':
+            _upgrade_from_v025_fast()
+            _READY = True
+            return
         if row and row[0] == '3':
             _upgrade_from_v024_fast()
             _READY = True
@@ -276,6 +306,7 @@ def fetch_due(today,lang=None,limit=20):
 def _library_where(lang=None,query='',starred=False,status='active',review_mode='all'):
     q=' WHERE 1=1';args=[]
     if status!='all':q+=' AND v.status=?';args.append(status)
+    else:q+=" AND v.status!='deleted'"
     if lang:q+=' AND v.language=?';args.append(lang)
     if query:q+=' AND (v.term LIKE ? OR v.meaning_zh LIKE ? OR v.example LIKE ?)';args.extend(['%'+query+'%']*3)
     if starred:q+=' AND b.word_id IS NOT NULL'
@@ -363,6 +394,71 @@ def set_review_modes_bulk(word_ids,mode,dry_run=False):
                 else:
                     c.execute(f"UPDATE vocabulary SET review_mode=?,sleep_started_on=CASE WHEN ?='sleep' THEN CASE WHEN review_mode='sleep' THEN sleep_started_on ELSE ? END ELSE '' END,updated_at=? WHERE id IN {w}",[mode,mode,stamp,stamp,*chunk])
     return {'selected':len(ids),'mode':mode,'dry_run':dry_run}
+
+def _validate_bulk_delete_ids(word_ids,max_items=500):
+    if not isinstance(word_ids,list) or not 1<=len(word_ids)<=max_items:
+        raise ValueError(f'每次只能選取1至{max_items}個詞彙')
+    if any(not isinstance(wid,str) or not (1<=len(wid)<=120) for wid in word_ids):
+        raise ValueError('詞彙 ID 格式錯誤')
+    if len(set(word_ids))!=len(word_ids):
+        raise ValueError('請勿重複提交相同詞彙')
+    return word_ids
+
+
+def _delete_selected_info(c,ids,expected):
+    rows=[]
+    for offset in range(0,len(ids),100):
+        part=ids[offset:offset+100]
+        rows.extend(c.execute(
+            'SELECT id,language,term,status FROM vocabulary WHERE id IN ('+
+            ','.join('?' for _ in part)+')',part).fetchall())
+    if len(rows)!=len(ids) or any(r[3] not in expected for r in rows):
+        raise ValueError('部分詞彙已不存在或狀態改變；請重新整理後再試')
+    counts={lang:sum(row[1]==lang for row in rows) for lang in LANGS}
+    preview=[{'language':row[1],'term':row[2]} for row in rows[:10]]
+    return {'selected':len(ids),'by_language':counts,'examples':preview}
+
+
+def delete_words_bulk(word_ids,dry_run=False):
+    """Reversible delete: hide cards, keep all history and no-repeat registry.
+
+    The row's former status is saved; re-importing into ANOTHER language is
+    allowed because registry reservations are keyed by language. Keeping the
+    same-language historical alias preserves TriWords permanent deduplication.
+    """
+    ids=_validate_bulk_delete_ids(word_ids)
+    with connection() as c:
+        result=_delete_selected_info(c,ids,('active','known','pending'))
+        if not dry_run:
+            stamp=now()
+            for offset in range(0,len(ids),100):
+                part=ids[offset:offset+100]
+                marks=','.join('?' for _ in part)
+                c.execute(
+                    "UPDATE vocabulary SET deleted_from_status=status,status='deleted',"
+                    "deleted_at=?,updated_at=? WHERE id IN ("+marks+") AND status IN ('active','known','pending')",
+                    [stamp,stamp,*part])
+    return {**result,'dry_run':bool(dry_run),'reversible':True}
+
+
+def restore_words_bulk(word_ids,dry_run=False):
+    """Restore tombstoned words without changing due dates or review history."""
+    ids=_validate_bulk_delete_ids(word_ids)
+    with connection() as c:
+        result=_delete_selected_info(c,ids,('deleted',))
+        if not dry_run:
+            stamp=now()
+            for offset in range(0,len(ids),100):
+                part=ids[offset:offset+100]
+                marks=','.join('?' for _ in part)
+                c.execute(
+                    "UPDATE vocabulary SET status=CASE "
+                    "WHEN deleted_from_status IN ('active','known','pending') THEN deleted_from_status "
+                    "ELSE 'pending' END,deleted_from_status='',deleted_at='',updated_at=? "
+                    "WHERE id IN ("+marks+") AND status='deleted'",
+                    [stamp,*part])
+    return {**result,'dry_run':bool(dry_run),'restored':not dry_run}
+
 
 def fetch_pending(limit=100):
     with connection() as c:
@@ -463,6 +559,7 @@ def update_word(wid,values,context=None,activate=False,today=None):
         old=c.execute('SELECT language,term,normalized_term,status,meaning_zh,reading FROM vocabulary WHERE id=?',(wid,)).fetchone()
         if not old:raise KeyError('詞彙不存在')
         lang,term,old_norm,status,old_meaning,old_reading=old
+        if status=='deleted':raise KeyError('回收區詞彙請先還原')
         new_term=str(values.get('term',term)).strip()
         if not new_term:raise ValueError('單字不得留空')
         norm=normalize(new_term)
@@ -479,13 +576,13 @@ def update_word(wid,values,context=None,activate=False,today=None):
 
 def mark_known(wid):
     with connection() as c:
-        if not c.execute('SELECT 1 FROM vocabulary WHERE id=?',(wid,)).fetchone():raise KeyError('詞彙不存在')
+        if not c.execute("SELECT 1 FROM vocabulary WHERE id=? AND status!='deleted'",(wid,)).fetchone():raise KeyError('詞彙不存在')
         c.execute("UPDATE vocabulary SET status='known',known_at=?,updated_at=? WHERE id=?",(now(),now(),wid))
     return wid
 
 def requeue(wid):
     with connection() as c:
-        if not c.execute('SELECT 1 FROM vocabulary WHERE id=?',(wid,)).fetchone():raise KeyError('詞彙不存在')
+        if not c.execute("SELECT 1 FROM vocabulary WHERE id=? AND status!='deleted'",(wid,)).fetchone():raise KeyError('詞彙不存在')
         c.execute("UPDATE vocabulary SET status='pending',review_mode='normal',sleep_started_on='',known_at='',updated_at=? WHERE id=?",(now(),wid))
         c.execute('DELETE FROM review_progress WHERE word_id=?',(wid,)) # preserve history for auditing
     return wid
@@ -517,7 +614,7 @@ def save_daily(day,lang,words):
 
 def set_bookmark(wid,enabled):
     with connection() as c:
-        if not c.execute('SELECT 1 FROM vocabulary WHERE id=?',(wid,)).fetchone():raise KeyError('詞彙不存在')
+        if not c.execute("SELECT 1 FROM vocabulary WHERE id=? AND status!='deleted'",(wid,)).fetchone():raise KeyError('詞彙不存在')
         if enabled:c.execute('INSERT OR IGNORE INTO bookmarks(word_id,created_at) VALUES(?,?)',(wid,now()))
         else:c.execute('DELETE FROM bookmarks WHERE word_id=?',(wid,))
     return {'id':wid,'bookmarked':enabled}

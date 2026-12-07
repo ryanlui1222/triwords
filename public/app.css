@@ -59,3 +59,7 @@
 .library-sort-row .select-input{flex:1;min-width:235px}
 .library-sort-row .small{flex-basis:100%}
 @media(max-width:420px){.library-sort-row .select-input{min-width:0;width:100%}}
+
+.pending-bulk-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 0;border-bottom:1px solid var(--line)}
+.pending-item>.library-check{flex:none;margin-right:4px}
+.pending-bulk-actions .secondary{margin-left:auto}
