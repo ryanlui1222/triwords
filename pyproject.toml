@@ -1,6 +1,6 @@
 [project]
 name = "triwords-daily"
-version = "1.0.0"
+version = "1.2.0"
 description = "Personal tri-language vocabulary PWA"
 requires-python = ">=3.12,<3.13"
 dependencies = [

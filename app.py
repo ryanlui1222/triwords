@@ -110,7 +110,7 @@ class BulkWord(BaseModel):
     term: str = Field(min_length=1,max_length=120)
 
 class BulkImport(BaseModel):
-    # The 5-word limit applies to Gemini generation, not importing drafts.
+    # AI generation is capped at ten per request; bulk import stays at 100.
     items: list[BulkWord] = Field(min_length=1,max_length=100)
 
 class WordEdit(BaseModel):
@@ -256,7 +256,7 @@ def bookmark(word_id:str, data:Bookmark, request:Request,_=Depends(auth), __=Dep
 @app.get('/api/pending')
 def pending(_=Depends(auth), __=Depends(ready)):
     words=db.fetch_pending(150)
-    return {'words':words,'batch_count':min(5,len(words))}
+    return {'words':words,'batch_count':min(10,len(words))}
 
 @app.get('/api/words/{word_id}')
 def get_word(word_id:str,_=Depends(auth), __=Depends(ready)):
@@ -316,7 +316,7 @@ def requeue_word(word_id:str,request:Request,_=Depends(auth), __=Depends(ready))
 
 
 def complete_with_gemini(words):
-    """One API request for up to five oldest pending words, in any languages.
+    """One API request for up to ten pending words, in any languages.
 
     IDs and original terms must match exactly; a partial/invalid response writes NOTHING.
     """
@@ -377,7 +377,9 @@ def complete_with_gemini(words):
 @app.post('/api/pending/generate')
 def generate_pending(request:Request,_=Depends(auth), __=Depends(ready)):
     same_origin(request)
-    words=db.fetch_pending(5)
+    if db.bulk_job_active():
+        raise HTTPException(409,'大量生成工作正在排隊或執行；請先完成該工作再使用即時補全。')
+    words=db.fetch_pending(10)
     if not words:return {'generated':0,'words':[],'message':'沒有待補全的生字'}
     completed=complete_with_gemini(words)
     ids=[w['id'] for w in words]
@@ -385,6 +387,73 @@ def generate_pending(request:Request,_=Depends(auth), __=Depends(ready)):
     try:db.save_ai_completed(completed,expected,current_date())
     except RuntimeError as exc:raise HTTPException(409,str(exc))
     return {'generated':len(ids),'words':[db.get_word(wid,current_date()) for wid in ids]}
+
+class BulkGenerationRequest(BaseModel):
+    count: Literal[10,50,100]
+
+class BulkGenerationResume(BaseModel):
+    job_id: str = Field(min_length=1,max_length=64)
+
+
+def _dispatch_bulk_job(job_id:str):
+    """GitHub accepts an authenticated request; completion is asynchronous."""
+    token=os.getenv('GITHUB_DISPATCH_TOKEN','').strip()
+    repo=os.getenv('GITHUB_REPOSITORY','').strip()
+    if not token or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo):
+        raise HTTPException(503,'請先在 Vercel 設定 GITHUB_DISPATCH_TOKEN 和 GITHUB_REPOSITORY')
+    workflow='bulk-vocabulary.yml'
+    api_url=f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches'
+    payload=json.dumps({'ref':'main','inputs':{'job_id':job_id}}).encode('utf-8')
+    req=UrlRequest(api_url,data=payload,method='POST',headers={
+        'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json',
+        'X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json',
+        'User-Agent':'TriWords-Personal-App'})
+    try:
+        with urlopen(req,timeout=9) as res:
+            if res.status!=204:raise HTTPException(502,f'GitHub 回傳 HTTP {res.status}')
+    except HTTPError as exc:
+        if exc.code in (401,403):msg='GitHub Token 權限不足（需要 Actions Read and write）'
+        elif exc.code==404:msg='找不到 GitHub Repo 或 bulk-vocabulary.yml；請先將 Workflow 上傳 main'
+        elif exc.code==422:msg='GitHub 不接受工作流程輸入；請確認 workflow_dispatch.job_id 設定'
+        else:msg=f'GitHub 工作提交失敗（HTTP {exc.code}）'
+        db.fail_bulk_job(job_id,msg)
+        raise HTTPException(502,msg)
+    except (URLError,TimeoutError,OSError):
+        # A timeout can mean accepted-but-unknown. Keep queued; do not auto duplicate.
+        raise HTTPException(502,'無法確定 GitHub 是否已收到請求；請先查看 Actions，再決定是否重試')
+    return {'queued':True,'job_id':job_id,'actions_url':f'https://github.com/{repo}/actions/workflows/{workflow}',
+            'message':'已向 GitHub Actions 提交大量補全工作；可刷新進度查看完成數。'}
+
+@app.get('/api/pending/bulk/status')
+def bulk_status(_=Depends(auth), __=Depends(ready)):
+    return {'job':db.latest_bulk_job()}
+
+@app.post('/api/pending/bulk/start')
+def bulk_start(data:BulkGenerationRequest,request:Request,_=Depends(auth), __=Depends(ready)):
+    same_origin(request)
+    # Configuration check before reserving any pending entries.
+    if not os.getenv('GITHUB_DISPATCH_TOKEN','').strip() or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',os.getenv('GITHUB_REPOSITORY','').strip()):
+        raise HTTPException(503,'尚未在 Vercel 設定 GitHub 工作流程 Token 及 Repository')
+    try:
+        job=db.create_bulk_job(data.count)
+    except db.BulkJobConflict as exc:
+        raise HTTPException(409,str(exc))
+    if not job:raise HTTPException(409,'沒有待補全的生字')
+    return {**_dispatch_bulk_job(job['id']),'job':db.latest_bulk_job()}
+
+@app.post('/api/pending/bulk/resume')
+def bulk_resume(data:BulkGenerationResume,request:Request,_=Depends(auth), __=Depends(ready)):
+    same_origin(request)
+    try:db.resume_bulk_job(data.job_id)
+    except (ValueError,KeyError) as exc:raise HTTPException(409,str(exc))
+    return {**_dispatch_bulk_job(data.job_id),'job':db.latest_bulk_job()}
+
+@app.post('/api/pending/bulk/cancel')
+def bulk_cancel(data:BulkGenerationResume,request:Request,_=Depends(auth), __=Depends(ready)):
+    same_origin(request)
+    try:db.cancel_bulk_job(data.job_id)
+    except (ValueError,KeyError) as exc:raise HTTPException(409,str(exc))
+    return {'job':db.latest_bulk_job(),'message':'已要求取消；執行中的批次可能仍會完成後才停止。'}
 
 @app.post('/api/daily/retry')
 def retry_daily(request:Request,_=Depends(auth), __=Depends(ready)):

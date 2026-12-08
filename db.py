@@ -658,10 +658,20 @@ def requeue(wid):
     return wid
 
 def save_ai_completed(items,expected,day):
-    """Single transaction: all first-five IDs must still be pending."""
+    """Atomic ten-word batch commit; verify each original term remains pending.
+
+    Used by both the Vercel manual endpoint and the GitHub batch worker.
+    Never overwrite edited, deleted, or already-completed words.
+    """
+    if not 1<=len(expected)<=10 or len({wid for wid,_,_ in expected})!=len(expected):
+        raise ValueError('每批必須是1至10個不重複的詞彙')
     with connection() as c:
-        actual=[tuple(r) for r in c.execute("SELECT id,language,term FROM vocabulary WHERE status='pending' ORDER BY created_at,id LIMIT 5").fetchall()]
-        if actual!=expected:raise RuntimeError('生字清單已有變化，請重新整理後再按生成')
+        placeholders=','.join('?' for _ in expected)
+        rows=c.execute(f'SELECT id,language,term,status FROM vocabulary WHERE id IN ({placeholders})',
+                       tuple(wid for wid,_,_ in expected)).fetchall()
+        existing={row[0]:(row[1],row[2],row[3]) for row in rows}
+        if any(existing.get(wid)!=(lang,term,'pending') for wid,lang,term in expected):
+            raise RuntimeError('生字清單已有變化，已保留該批資料，請稍後重試')
         for wid,lang,term in expected:
             d=items[wid]
             c.execute("UPDATE vocabulary SET reading=?,part_of_speech=?,meaning_zh=?,example=?,example_zh=?,level=?,topic=?,status='active',known_at='',updated_at=?,sort_key=? WHERE id=? AND status='pending'",
@@ -820,3 +830,146 @@ def release_daily_dispatch(day,stamp):
     with connection() as c:
         c.execute('DELETE FROM daily_dispatch_guard WHERE lesson_date=? AND requested_at=?',(day,stamp))
 
+
+
+# v1.2: Durable, user-triggered batch completion. No scheduled run is created.
+_BULK_READY=False
+_BULK_LOCK=threading.Lock()
+
+class BulkJobConflict(ValueError):
+    pass
+
+def ensure_bulk_schema():
+    """Small additive schema, installed only when bulk generation is used."""
+    global _BULK_READY
+    if _BULK_READY:return
+    with _BULK_LOCK:
+        if _BULK_READY:return
+        with connection() as c:
+            c.execute("""CREATE TABLE IF NOT EXISTS bulk_generation_jobs (
+                id TEXT PRIMARY KEY,
+                requested INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('queued','running','failed','completed','cancelled','cancelling')),
+                lock_key TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                error TEXT NOT NULL DEFAULT '',
+                attempts INTEGER NOT NULL DEFAULT 0
+            )""")
+            c.execute("""CREATE TABLE IF NOT EXISTS bulk_generation_items (
+                job_id TEXT NOT NULL, word_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                PRIMARY KEY(job_id,ordinal), UNIQUE(job_id,word_id)
+            )""")
+            c.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_bulk_one_active
+                ON bulk_generation_jobs(lock_key)
+                WHERE status IN ('queued','running','failed','cancelling')""")
+        _BULK_READY=True
+
+def _bulk_summary(c,jobrow):
+    if not jobrow:return None
+    jid,requested,status,created,updated,error,attempts=jobrow
+    rows=c.execute("""SELECT v.status, COUNT(*) FROM bulk_generation_items i
+       JOIN vocabulary v ON v.id=i.word_id WHERE i.job_id=? GROUP BY v.status""",(jid,)).fetchall()
+    counts={k:int(v) for k,v in rows}
+    remaining=counts.get('pending',0)
+    completed=counts.get('active',0)
+    skipped=max(0,requested-completed-remaining)
+    return {'id':jid,'requested':int(requested),'status':status,'completed':completed,
+            'remaining':remaining,'skipped':skipped,'attempts':attempts,'error':error,
+            'created_at':created,'updated_at':updated}
+
+def latest_bulk_job():
+    ensure_bulk_schema()
+    with connection() as c:
+        row=c.execute("""SELECT id,requested,status,created_at,updated_at,error,attempts
+          FROM bulk_generation_jobs ORDER BY
+             CASE WHEN status IN ('queued','running','failed','cancelling') THEN 0 ELSE 1 END,
+             created_at DESC LIMIT 1""").fetchone()
+        return _bulk_summary(c,row)
+
+def bulk_job_active():
+    ensure_bulk_schema()
+    with connection() as c:
+        return bool(c.execute("SELECT 1 FROM bulk_generation_jobs WHERE status IN ('queued','running','cancelling') LIMIT 1").fetchone())
+
+def create_bulk_job(count):
+    if count not in (10,50,100):raise ValueError('一次只能選10、50或100詞')
+    ensure_bulk_schema()
+    jid=str(uuid.uuid4())
+    with connection() as c:
+        existing=c.execute("SELECT id FROM bulk_generation_jobs WHERE status IN ('queued','running','failed','cancelling') LIMIT 1").fetchone()
+        if existing:raise BulkJobConflict('仍有進行中或未完成的大量生成工作，請先查看進度、繼續或取消')
+        ids=[row[0] for row in c.execute("SELECT id FROM vocabulary WHERE status='pending' ORDER BY created_at,id LIMIT ?",(count,)).fetchall()]
+        if not ids:return None
+        try:
+            c.execute("INSERT INTO bulk_generation_jobs(id,requested,status,created_at,updated_at) VALUES(?,?,'queued',?,?)",(jid,len(ids),now(),now()))
+        except Exception as exc:
+            if 'unique' in str(exc).lower():raise BulkJobConflict('已有另一個大量生成任務，請先刷新進度') from exc
+            raise
+        # One SQL statement instead of up to 100 remote INSERT round trips.
+        # This is important on Vercel, where Turso latency multiplies per request.
+        c.execute('''INSERT INTO bulk_generation_items(job_id,word_id,ordinal)
+           SELECT ?, id, ROW_NUMBER() OVER (ORDER BY created_at,id)
+           FROM vocabulary WHERE status='pending'
+           ORDER BY created_at,id LIMIT ?''',(jid,len(ids)))
+        actual=c.execute('SELECT count(*) FROM bulk_generation_items WHERE job_id=?',(jid,)).fetchone()[0]
+        if actual!=len(ids):
+            raise RuntimeError('建立工作期間生字庫已改變；未建立不完整工作，請重新提交')
+    return {'id':jid,'requested':len(ids)}
+
+def claim_bulk_job(jid):
+    ensure_bulk_schema()
+    with connection() as c:
+        rows=c.execute("UPDATE bulk_generation_jobs SET status='running',attempts=attempts+1,updated_at=? WHERE id=? AND status='queued' RETURNING id",(now(),jid)).fetchall()
+        return bool(rows)
+
+def next_bulk_batch(jid,limit=10):
+    if not 1<=limit<=10:raise ValueError('bulk batch limit is 1..10')
+    ensure_bulk_schema()
+    with connection() as c:
+        row=c.execute('SELECT status FROM bulk_generation_jobs WHERE id=?',(jid,)).fetchone()
+        if not row or row[0]!='running':return []
+        ids=[r[0] for r in c.execute("""SELECT i.word_id FROM bulk_generation_items i
+              JOIN vocabulary v ON v.id=i.word_id
+              WHERE i.job_id=? AND v.status='pending' ORDER BY i.ordinal LIMIT ?""",(jid,limit)).fetchall()]
+        if not ids:return []
+        placeholders=','.join('?' for _ in ids)
+        # Keep the original job order while decorating words for Gemini.
+        rows=dicts(c.execute(f'SELECT {QSELECT}{QFROM} WHERE v.id IN ({placeholders})',tuple(ids)))
+        by_id={r['id']:r for r in decorate(rows,date.today().isoformat())}
+        return [by_id[wid] for wid in ids if wid in by_id]
+
+def set_bulk_job_status(jid,status,error=''):
+    if status not in ('completed','failed'):raise ValueError('invalid bulk terminal status')
+    ensure_bulk_schema()
+    with connection() as c:
+        c.execute("UPDATE bulk_generation_jobs SET status=?,error=?,updated_at=? WHERE id=? AND status='running'",(status,str(error)[:800],now(),jid))
+
+def fail_bulk_job(jid,error):
+    ensure_bulk_schema()
+    with connection() as c:
+        c.execute("UPDATE bulk_generation_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND status='queued'",(str(error)[:800],now(),jid))
+
+def resume_bulk_job(jid):
+    ensure_bulk_schema()
+    with connection() as c:
+        row=c.execute('SELECT status FROM bulk_generation_jobs WHERE id=?',(jid,)).fetchone()
+        if not row:raise KeyError('找不到大量生成工作')
+        if row[0]!='failed':raise ValueError('只有失敗的工作可以重新提交')
+        c.execute("UPDATE bulk_generation_jobs SET status='queued',error='',updated_at=? WHERE id=? AND status='failed'",(now(),jid))
+
+def cancel_bulk_job(jid):
+    ensure_bulk_schema()
+    with connection() as c:
+        row=c.execute('SELECT status FROM bulk_generation_jobs WHERE id=?',(jid,)).fetchone()
+        if not row:raise KeyError('找不到大量生成工作')
+        if row[0] not in ('failed','queued','running','cancelling'):raise ValueError('這個工作已完成或取消')
+        if row[0]=='running':
+            c.execute("UPDATE bulk_generation_jobs SET status='cancelling',updated_at=? WHERE id=?",(now(),jid))
+        elif row[0]!='cancelling':
+            c.execute("UPDATE bulk_generation_jobs SET status='cancelled',updated_at=? WHERE id=?",(now(),jid))
+
+def finish_bulk_cancellation(jid):
+    ensure_bulk_schema()
+    with connection() as c:
+        c.execute("UPDATE bulk_generation_jobs SET status='cancelled',updated_at=? WHERE id=? AND status='cancelling'",(now(),jid))
