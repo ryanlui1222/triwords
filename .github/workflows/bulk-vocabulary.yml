@@ -1,0 +1,34 @@
+name: 手動大量補全生字
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: '由 TriWords App 建立的工作 ID（不要自行填寫任意 ID）'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: triwords-manual-bulk
+  cancel-in-progress: false
+jobs:
+  complete:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安裝套件
+        run: pip install -r requirements-generator.txt
+      - name: 每批10詞，成功即儲存至 Turso
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          TURSO_DRIVER: ${{ vars.TURSO_DRIVER || 'libsql' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+          APP_TIMEZONE: Asia/Hong_Kong
+          BULK_JOB_ID: ${{ inputs.job_id }}
+        run: python generate_pending_bulk.py --job-id "$BULK_JOB_ID"
