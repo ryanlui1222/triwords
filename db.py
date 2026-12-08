@@ -116,12 +116,35 @@ def _upgrade_from_v025_fast():
     """Newer databases already have v0.2.5 schema, add just tombstone columns."""
     with connection() as c:
         _install_delete_schema(c)
+        _install_graduation_schema(c)
 
 def _upgrade_from_v024_fast():
     """Avoid replaying v0.2 legacy DDL or a large backfill for version 3."""
     with connection() as c:
         _install_sort_schema(c)
         _install_delete_schema(c)
+        _install_graduation_schema(c)
+
+def _install_graduation_schema(c):
+    """v1.0: additive migration; never touch previous reviews or due dates."""
+    columns={r[1] for r in c.execute('PRAGMA table_info(vocabulary)').fetchall()}
+    for name,definition in (
+        ('graduation_pending','INTEGER NOT NULL DEFAULT 0'),
+        ('graduated_at',"TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name not in columns:
+            try:c.execute(f'ALTER TABLE vocabulary ADD COLUMN {name} {definition}')
+            except Exception:
+                if name not in {r[1] for r in c.execute('PRAGMA table_info(vocabulary)').fetchall()}:raise
+    c.execute('CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_vocab_graduation_pending ON vocabulary(graduation_pending,status)')
+    c.execute("INSERT OR REPLACE INTO schema_metadata(key,value) VALUES('schema_version','6')")
+
+
+def _upgrade_to_v1_fast():
+    with connection() as c:
+        _install_graduation_schema(c)
+
 
 def backfill_sort_keys(batch_size=25):
     """Backfill one small batch outside HTTP requests (GitHub Action).
@@ -156,11 +179,16 @@ def init_db():
         for statement in SCHEMA.split(';'):
             if statement.strip():c.execute(statement)
         version=c.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone()
+        if version and version[0]=='6':
+            _READY=True
+            return
         if version and version[0]=='5':
+            _install_graduation_schema(c)
             _READY=True
             return
         if version and version[0]=='4':
             _install_delete_schema(c)
+            _install_graduation_schema(c)
             _READY=True
             return
         if not version or version[0] not in ('2','3'):
@@ -209,6 +237,7 @@ def init_db():
         # Vercel's request lifecycle; run repair_sort_keys.py using GitHub Actions.
         _install_sort_schema(c)
         _install_delete_schema(c)
+        _install_graduation_schema(c)
     _READY=True
 
 def ensure_ready():
@@ -240,9 +269,13 @@ def ensure_ready():
             )):
                 raise
         else:
-            if row and row[0] == '5':
+            if row and row[0] == '6':
                 _READY = True
                 return
+        if row and row[0] == '5':
+            _upgrade_to_v1_fast()
+            _READY = True
+            return
         if row and row[0] == '4':
             _upgrade_from_v025_fast()
             _READY = True
@@ -263,7 +296,7 @@ def reserve(c,lang,term,wid):
     c.execute('INSERT INTO term_registry(language,normalized_term,word_id,registered_at) VALUES(?,?,?,?)',(lang,key,wid,now()))
     return key
 
-WORDS=('id','language','term','reading','part_of_speech','meaning_zh','example','example_zh','level','topic','created_at','source','status','context_sentence','known_at','review_mode','sleep_started_on')
+WORDS=('id','language','term','reading','part_of_speech','meaning_zh','example','example_zh','level','topic','created_at','source','status','context_sentence','known_at','review_mode','sleep_started_on','graduation_pending','graduated_at')
 COLUMNS=WORDS+('bookmarked','repetitions','interval_days','ease','due_date')
 QSELECT=','.join('v.'+x for x in WORDS)+",CASE WHEN b.word_id IS NULL THEN 0 ELSE 1 END,COALESCE(r.repetitions,0),COALESCE(r.interval_days,0),COALESCE(r.ease,2.5),r.due_date"
 QFROM=' FROM vocabulary v LEFT JOIN bookmarks b ON v.id=b.word_id LEFT JOIN review_progress r ON r.word_id=v.id'
@@ -288,19 +321,49 @@ def fetch_lesson(day,lang=None):
         q+=" ORDER BY CASE d.language WHEN 'en' THEN 0 WHEN 'ja' THEN 1 ELSE 2 END,d.ordinal"
         return decorate(dicts(c.execute(q,args)),day)
 def fetch_due(today,lang=None,limit=50):
-    """Fetch one page of up to 50 due words, focus first, without daily quota.
+    """One server-side batch: reserve 80/20 focus/normal slots, then fill vacancies.
 
-    Already-reviewed words leave this query naturally because review_word()
-    advances due_date. Keep review_daily_completed for historical statistics only.
+    The ratio is loaded from app_settings within the same SQL statement. Priority
+    never changes scheduling, and sleeping/known/deleted words are excluded.
     """
-    if not 1 <= int(limit) <= 50:raise ValueError('每批複習須為1至50詞')
+    limit=int(limit)
+    if not 1 <= limit <= 50:raise ValueError('每批複習須為1至50詞')
+    language_clause=' AND v.language=?' if lang else ''
+    args=[today]
+    if lang:args.append(lang)
+    # ROW_NUMBER ranks all due words in each mode; winners chooses a first tier
+    # (reserved quota) and uses remaining rows only to fill unused slots.
+    sql=f"""
+    WITH settings AS (
+       SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings
+           WHERE key='review_focus_percent'),80) AS focus_percent
+    ), ranked AS (
+       SELECT v.id, v.review_mode,
+           ROW_NUMBER() OVER (PARTITION BY v.review_mode
+             ORDER BY r.due_date ASC,v.language ASC,v.term ASC,v.id ASC) AS rank_in_mode
+       FROM vocabulary v JOIN review_progress r ON r.word_id=v.id
+       WHERE v.status='active' AND v.review_mode IN ('focus','normal')
+         AND r.due_date<=?{language_clause}
+    ), chosen AS (
+       SELECT ranked.id,
+           CASE WHEN ranked.review_mode='focus' AND ranked.rank_in_mode <=
+                     ((? * settings.focus_percent + 99) / 100)
+                THEN 0
+                WHEN ranked.review_mode='normal' AND ranked.rank_in_mode <=
+                     (? - ((? * settings.focus_percent + 99) / 100))
+                THEN 0 ELSE 1 END AS priority_tier
+       FROM ranked CROSS JOIN settings
+    )
+    SELECT {QSELECT}{QFROM} JOIN chosen ON chosen.id=v.id
+    ORDER BY chosen.priority_tier ASC,
+      CASE v.review_mode WHEN 'focus' THEN 0 ELSE 1 END,
+      r.due_date ASC,v.language ASC,v.term ASC,v.id ASC
+    LIMIT ?
+    """
+    args.extend([limit,limit,limit,limit])
     with connection() as c:
-        q=f"SELECT {QSELECT}{QFROM} WHERE v.status='active' AND v.review_mode!='sleep' AND r.due_date<=?"
-        args=[today]
-        if lang:q+=' AND v.language=?';args.append(lang)
-        q+=" ORDER BY CASE v.review_mode WHEN 'focus' THEN 0 ELSE 1 END,r.due_date,v.language,v.term,v.id LIMIT ?"
-        args.append(limit)
-        return decorate(dicts(c.execute(q,args)),today)
+        return decorate(dicts(c.execute(sql,args)),today)
+
 
 def _library_where(lang=None,query='',starred=False,status='active',review_mode='all'):
     q=' WHERE 1=1';args=[]
@@ -309,7 +372,8 @@ def _library_where(lang=None,query='',starred=False,status='active',review_mode=
     if lang:q+=' AND v.language=?';args.append(lang)
     if query:q+=' AND (v.term LIKE ? OR v.meaning_zh LIKE ? OR v.example LIKE ?)';args.extend(['%'+query+'%']*3)
     if starred:q+=' AND b.word_id IS NOT NULL'
-    if review_mode!='all':q+=' AND v.status=\'active\' AND v.review_mode=?';args.append(review_mode)
+    if review_mode=='graduation':q+=" AND v.status='active' AND v.graduation_pending=1"
+    elif review_mode!='all':q+=' AND v.status=\'active\' AND v.review_mode=?';args.append(review_mode)
     return q,args
 
 LIBRARY_SORTS={
@@ -358,11 +422,25 @@ def matching_active_ids(lang=None,query='',starred=False,status='active',review_
 
 REVIEW_MODES=('focus','normal','sleep')
 
+FOCUS_PERCENTS=(50,60,70,80,90)
+
 def get_review_settings(day):
-    """Legacy read-only endpoint: completed count, 50 words per page, no daily cap."""
+    """Unlimited daily reviews; 50 per batch; configurable focus allocation."""
     with connection() as c:
-        row=c.execute('SELECT count(*) FROM review_daily_completed WHERE day=?',(day,)).fetchone()
-    return {'review_done_today':int(row[0]),'review_batch_size':50}
+        row=c.execute("""SELECT
+            (SELECT count(*) FROM review_daily_completed WHERE day=?),
+            COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings
+              WHERE key='review_focus_percent'),80)""",(day,)).fetchone()
+    return {'review_done_today':int(row[0]),'review_batch_size':50,
+            'focus_percent':int(row[1])}
+
+def set_review_focus_percent(percent):
+    if type(percent) is not int or percent not in FOCUS_PERCENTS:
+        raise ValueError('重點複習比例只支援50、60、70、80或90%')
+    with connection() as c:
+        c.execute("INSERT INTO app_settings(key,value) VALUES('review_focus_percent',?) "
+                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(percent),))
+    return {'focus_percent':percent,'normal_percent':100-percent}
 
 def set_review_modes_bulk(word_ids,mode,dry_run=False):
     """Atomic, same-mode bulk update. Never alter due_date/review history."""
@@ -382,9 +460,9 @@ def set_review_modes_bulk(word_ids,mode,dry_run=False):
             for offset in range(0,len(ids),250):
                 chunk=ids[offset:offset+250];w='('+','.join('?' for _ in chunk)+')'
                 if mode=='known':
-                    c.execute(f"UPDATE vocabulary SET status='known',known_at=?,updated_at=? WHERE id IN {w}",[stamp,stamp,*chunk])
+                    c.execute(f"UPDATE vocabulary SET status='known',known_at=?,graduation_pending=0,updated_at=? WHERE id IN {w}",[stamp,stamp,*chunk])
                 else:
-                    c.execute(f"UPDATE vocabulary SET review_mode=?,sleep_started_on=CASE WHEN ?='sleep' THEN CASE WHEN review_mode='sleep' THEN sleep_started_on ELSE ? END ELSE '' END,updated_at=? WHERE id IN {w}",[mode,mode,stamp,stamp,*chunk])
+                    c.execute(f"UPDATE vocabulary SET review_mode=?,graduation_pending=0,sleep_started_on=CASE WHEN ?='sleep' THEN CASE WHEN review_mode='sleep' THEN sleep_started_on ELSE ? END ELSE '' END,updated_at=? WHERE id IN {w}",[mode,mode,stamp,stamp,*chunk])
     return {'selected':len(ids),'mode':mode,'dry_run':dry_run}
 
 def _validate_bulk_delete_ids(word_ids,max_items=500):
@@ -569,13 +647,13 @@ def update_word(wid,values,context=None,activate=False,today=None):
 def mark_known(wid):
     with connection() as c:
         if not c.execute("SELECT 1 FROM vocabulary WHERE id=? AND status!='deleted'",(wid,)).fetchone():raise KeyError('詞彙不存在')
-        c.execute("UPDATE vocabulary SET status='known',known_at=?,updated_at=? WHERE id=?",(now(),now(),wid))
+        c.execute("UPDATE vocabulary SET status='known',known_at=?,graduation_pending=0,updated_at=? WHERE id=?",(now(),now(),wid))
     return wid
 
 def requeue(wid):
     with connection() as c:
         if not c.execute("SELECT 1 FROM vocabulary WHERE id=? AND status!='deleted'",(wid,)).fetchone():raise KeyError('詞彙不存在')
-        c.execute("UPDATE vocabulary SET status='pending',review_mode='normal',sleep_started_on='',known_at='',updated_at=? WHERE id=?",(now(),wid))
+        c.execute("UPDATE vocabulary SET status='pending',review_mode='normal',graduation_pending=0,sleep_started_on='',known_at='',updated_at=? WHERE id=?",(now(),wid))
         c.execute('DELETE FROM review_progress WHERE word_id=?',(wid,)) # preserve history for auditing
     return wid
 
@@ -622,28 +700,72 @@ def calculate_next(previous,rating,today):
     else:raise ValueError('未知評分')
     return reps,interval,round(ease,3),(date.fromisoformat(today)+timedelta(days=interval)).isoformat()
 
+def _long_interval_success(previous_reviewed_at,stamp):
+    """Require 30 *actual* elapsed days, not a forecast interval or due date.
+
+    A recent intervening review disqualifies graduation even when an older good
+    review happened over 30 days ago. Old date-only records are supported.
+    """
+    if not previous_reviewed_at:return False
+    try:
+        earlier=datetime.fromisoformat(str(previous_reviewed_at).replace('Z','+00:00'))
+        later=datetime.fromisoformat(stamp)
+        if earlier.tzinfo is not None and later.tzinfo is not None:
+            return later-earlier>=timedelta(days=30)
+        return later.date()-earlier.date()>=timedelta(days=30)
+    except (ValueError,TypeError):return False
+
+
 def review_word(wid,rating,request_id,today,source='today'):
     if rating not in ('again','hard','good','easy'):raise ValueError('未知評分')
     if source not in ('today','review'):raise ValueError('無效的複習來源')
     if not request_id or len(request_id)>120:raise ValueError('request_id 格式不正確')
     with connection() as c:
-        row=c.execute('SELECT status FROM vocabulary WHERE id=?',(wid,)).fetchone()
+        row=c.execute('SELECT status,review_mode,term FROM vocabulary WHERE id=?',(wid,)).fetchone()
         if not row:raise KeyError('詞彙不存在')
         if row[0]!='active':raise ValueError('待補全／已認識單字不可評分')
         if c.execute('SELECT 1 FROM review_history WHERE id=?',(request_id,)).fetchone():
             old=c.execute('SELECT due_date,interval_days FROM review_progress WHERE word_id=?',(wid,)).fetchone()
-            return {'word_id':wid,'due_date':old[0] if old else None,'interval_days':old[1] if old else None,'duplicate':True}
+            return {'word_id':wid,'due_date':old[0] if old else None,
+                    'interval_days':old[1] if old else None,'duplicate':True,'graduated':False}
         if source=='review':
             eligibility=c.execute('SELECT v.review_mode,r.due_date FROM vocabulary v LEFT JOIN review_progress r ON r.word_id=v.id WHERE v.id=?',(wid,)).fetchone()
             if not eligibility or eligibility[0]=='sleep' or not eligibility[1] or eligibility[1]>today:
                 raise ValueError('此詞彙目前不在可複習清單中')
-        prev=c.execute('SELECT repetitions,interval_days,ease FROM review_progress WHERE word_id=?',(wid,)).fetchone()
+        prev=c.execute('SELECT repetitions,interval_days,ease,last_reviewed_at FROM review_progress WHERE word_id=?',(wid,)).fetchone()
         reps,interval,ease,due=calculate_next(prev,rating,today)
-        c.execute('INSERT INTO review_progress(word_id,repetitions,interval_days,ease,due_date,last_reviewed_at) VALUES(?,?,?,?,?,?) ON CONFLICT(word_id) DO UPDATE SET repetitions=excluded.repetitions,interval_days=excluded.interval_days,ease=excluded.ease,due_date=excluded.due_date,last_reviewed_at=excluded.last_reviewed_at',(wid,reps,interval,ease,due,now()))
-        c.execute('INSERT INTO review_history(id,word_id,rating,reviewed_at) VALUES(?,?,?,?)',(request_id,wid,rating,now()))
+        stamp=now()
+        # Only the final successful review after >=30 real days can graduate a
+        # focus word. A high score/long scheduled interval alone is insufficient.
+        projected=12*min(reps,5)+7*math.log2(1+interval)+6*max(0,min(1,ease-1.8))
+        graduated=(row[1]=='focus' and rating in ('good','easy') and reps>=5
+                   and min(99,round(projected))>=90
+                   and prev is not None and _long_interval_success(prev[3],stamp))
+        c.execute('INSERT INTO review_progress(word_id,repetitions,interval_days,ease,due_date,last_reviewed_at) VALUES(?,?,?,?,?,?) ON CONFLICT(word_id) DO UPDATE SET repetitions=excluded.repetitions,interval_days=excluded.interval_days,ease=excluded.ease,due_date=excluded.due_date,last_reviewed_at=excluded.last_reviewed_at',(wid,reps,interval,ease,due,stamp))
+        c.execute('INSERT INTO review_history(id,word_id,rating,reviewed_at) VALUES(?,?,?,?)',(request_id,wid,rating,stamp))
+        if graduated:
+            c.execute("UPDATE vocabulary SET review_mode='normal',graduation_pending=1,graduated_at=?,updated_at=? WHERE id=? AND status='active' AND review_mode='focus'",(stamp,stamp,wid))
         if source=='review':
-            c.execute('INSERT OR IGNORE INTO review_daily_completed(day,word_id,reviewed_at) VALUES(?,?,?)',(today,wid,now()))
-    return {'word_id':wid,'due_date':due,'interval_days':interval,'duplicate':False}
+            c.execute('INSERT OR IGNORE INTO review_daily_completed(day,word_id,reviewed_at) VALUES(?,?,?)',(today,wid,stamp))
+    return {'word_id':wid,'due_date':due,'interval_days':interval,
+            'duplicate':False,'graduated':graduated,'graduation_pending':graduated,
+            'term':row[2] if graduated else None}
+
+
+def decide_graduation(wid,choice):
+    """User alone decides whether a graduated word becomes 'known'."""
+    if choice not in ('known','keep'):raise ValueError('畢業決定只支援 known 或 keep')
+    with connection() as c:
+        row=c.execute('SELECT status,graduation_pending FROM vocabulary WHERE id=?',(wid,)).fetchone()
+        if not row:raise KeyError('詞彙不存在')
+        if row[0]!='active' or not row[1]:raise ValueError('這個詞目前不在待確認畢業清單')
+        stamp=now()
+        if choice=='known':
+            c.execute("UPDATE vocabulary SET status='known',known_at=?,graduation_pending=0,updated_at=? WHERE id=?",(stamp,stamp,wid))
+        else:
+            c.execute('UPDATE vocabulary SET graduation_pending=0,updated_at=? WHERE id=?',(stamp,wid))
+    return {'word_id':wid,'choice':choice}
+
 
 def today_stats(today):
     """One remote SQL round trip for dashboard and daily review statistics."""
@@ -663,13 +785,14 @@ def today_stats(today):
          WHERE r.due_date<=? AND v.status='active' AND v.review_mode='normal'),
       (SELECT count(*) FROM vocabulary WHERE status='active' AND review_mode='sleep'),
       (SELECT count(*) FROM vocabulary WHERE status='active'),
-      (SELECT count(*) FROM review_daily_completed WHERE day=?)
+      (SELECT count(*) FROM review_daily_completed WHERE day=?),
+      (SELECT count(*) FROM vocabulary WHERE status='active' AND graduation_pending=1)
     """
     with connection() as c:
         row=c.execute(statement, (today,today,today,today,today,today)).fetchone()
     data=dict(zip(('new_words','due_reviews','studied_today','pending','known',
                    'focus_due','normal_due','sleeping','active_total',
-                   'review_done_today'),row))
+                   'review_done_today','graduation_pending_count'),row))
     return data
 
 def daily_counts(day):

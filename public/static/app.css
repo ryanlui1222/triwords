@@ -63,3 +63,14 @@
 .pending-bulk-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 0;border-bottom:1px solid var(--line)}
 .pending-item>.library-check{flex:none;margin-right:4px}
 .pending-bulk-actions .secondary{margin-left:auto}
+
+/* TriWords v1.0: gentle, actionable graduation recommendation. */
+.graduation-tag{background:#fcf1d9;border:1px solid #e4c890;color:#6b4a17;white-space:nowrap}
+.graduation-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:13px 0;padding:10px 0;border-top:1px solid var(--line)}
+.graduation-actions .small{flex:1 1 100%;line-height:1.5}
+.graduation-actions button{font-size:12px;padding:8px 12px}
+.graduation-notice{background:var(--accent-light);border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin-bottom:14px}
+.graduation-notice p{margin:4px 0}
+.graduation-notice .graduation-actions{margin-bottom:0}
+.graduation-link{margin:0 0 16px;font-size:12px}
+@media(max-width:420px){.graduation-actions button{flex:1 1 auto}}

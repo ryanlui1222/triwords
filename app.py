@@ -83,6 +83,12 @@ class BulkWordDelete(BaseModel):
     ids: list[str] = Field(min_length=1,max_length=500)
     dry_run: bool = False
 
+class ReviewFocusSetting(BaseModel):
+    focus_percent: Literal[50,60,70,80,90]
+
+class GraduationChoice(BaseModel):
+    choice: Literal['known','keep']
+
 class Bookmark(BaseModel):
     enabled: bool
 
@@ -185,14 +191,14 @@ def library(lang:str|None=None,q:str='',bookmarked:bool=False,limit:int=100,offs
     if len(q)>100: raise HTTPException(400,'搜尋字詞過長')
     if limit<1 or limit>250 or offset<0 or offset>100000: raise HTTPException(400,'分頁參數不正確')
     if status not in ('active','known','pending','deleted','all'): raise HTTPException(400,'詞庫狀態不正確')
-    if mode not in ('all','normal','focus','sleep'):raise HTTPException(400,'複習模式不正確')
+    if mode not in ('all','normal','focus','sleep','graduation'):raise HTTPException(400,'複習模式不正確')
     if sort not in (*db.LIBRARY_SORTS,'mastery_asc','mastery_desc'):raise HTTPException(400,'不支援的詞庫排序方式')
     return {'words':db.fetch_library(lang,q,bookmarked,limit,offset,status,current_date(),mode,sort)}
 
 @app.get('/api/library/selection')
 def library_selection(lang:str|None=None,q:str='',bookmarked:bool=False,status:str='active',mode:str='all',_=Depends(auth), __=Depends(ready)):
     valid_lang(lang)
-    if len(q)>100 or status not in ('active','known','pending','all') or mode not in ('all','normal','focus','sleep'):
+    if len(q)>100 or status not in ('active','known','pending','all') or mode not in ('all','normal','focus','sleep','graduation'):
         raise HTTPException(400,'篩選參數不正確')
     try:ids=db.matching_active_ids(lang,q,bookmarked,status,mode)
     except ValueError as exc:raise HTTPException(400,str(exc))
@@ -201,6 +207,12 @@ def library_selection(lang:str|None=None,q:str='',bookmarked:bool=False,status:s
 @app.get('/api/review/settings')
 def review_settings(_=Depends(auth), __=Depends(ready)):
     return db.get_review_settings(current_date())
+
+@app.post('/api/review/settings')
+def update_review_settings(data:ReviewFocusSetting,request:Request,_=Depends(auth), __=Depends(ready)):
+    same_origin(request)
+    try:return db.set_review_focus_percent(data.focus_percent)
+    except ValueError as exc:raise HTTPException(400,str(exc))
 
 @app.post('/api/words/review-mode/bulk')
 def bulk_review_mode(data:BulkReviewMode,request:Request,_=Depends(auth), __=Depends(ready)):
@@ -226,6 +238,14 @@ def review(data:Review,request:Request,_=Depends(auth), __=Depends(ready)):
     try: return db.review_word(data.word_id,data.rating,data.request_id,current_date(),data.source)
     except KeyError: raise HTTPException(404,'詞彙不存在')
     except ValueError as e: raise HTTPException(400,str(e))
+
+@app.post('/api/words/{word_id}/graduation')
+def graduation_decision(word_id:str,data:GraduationChoice,request:Request,_=Depends(auth), __=Depends(ready)):
+    same_origin(request)
+    try:result=db.decide_graduation(word_id,data.choice)
+    except KeyError:raise HTTPException(404,'詞彙不存在')
+    except ValueError as exc:raise HTTPException(409,str(exc))
+    return {**result,'word':db.get_word(word_id,current_date())}
 
 @app.post('/api/bookmark/{word_id}')
 def bookmark(word_id:str, data:Bookmark, request:Request,_=Depends(auth), __=Depends(ready)):
