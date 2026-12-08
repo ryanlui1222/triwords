@@ -74,3 +74,93 @@
 .graduation-notice .graduation-actions{margin-bottom:0}
 .graduation-link{margin:0 0 16px;font-size:12px}
 @media(max-width:420px){.graduation-actions button{flex:1 1 auto}}
+
+/* TriWords v1.1 — focused UI refinements. No database or learning algorithm changes. */
+/* Statistical information is a light numeric rail, not six independent cards. */
+.v11-flat-stats{grid-template-columns:repeat(3,minmax(0,1fr));column-gap:23px;row-gap:18px;margin:0 0 9px}
+.v11-flat-stats .stat{background:transparent;border:0;border-bottom:1px solid var(--line);box-shadow:none;border-radius:0;text-align:left;padding:4px 0 9px;min-width:0}
+.v11-flat-stats .stat strong{font-size:clamp(24px,4vw,30px);color:var(--ink);line-height:1.13;font-variant-numeric:tabular-nums}
+.v11-flat-stats .stat span{display:block;color:var(--muted);font-size:12px;margin-top:3px;line-height:1.45}
+.v11-text-link{border:0;background:transparent;color:var(--accent);font-size:12px;font-weight:650;padding:5px 0;margin-bottom:18px}
+/* Review statistics: three useful numbers and one disclosure, no boxed explanation. */
+.v11-review-info{display:flex;align-items:center;gap:8px 20px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding:0 0 12px;margin:-4px 0 18px;font-size:12px;color:var(--muted)}
+.v11-review-info>span strong{color:var(--ink);font-size:13px;margin-left:4px;font-variant-numeric:tabular-nums}
+.v11-review-rules{margin:0 0 0 auto;border:0;padding:0;max-width:100%}
+.v11-review-rules summary{color:var(--accent);font-size:12px;white-space:nowrap}
+.v11-review-rules[open]{flex-basis:100%;margin:2px 0 0}
+.v11-review-rules p{font-size:12px;line-height:1.7;margin:6px 0;color:var(--muted)}
+/* Shared Today / Review flashcard. */
+.v11-flashcard{display:block;min-height:0;padding:25px 26px 17px;border-radius:23px;margin-bottom:12px}
+.v11-card-top{display:flex;align-items:flex-start;justify-content:space-between;gap:18px;min-height:35px}
+.v11-memory-bars{height:32px;display:flex;align-items:end;gap:4px;flex-shrink:0}
+.v11-memory-bars i{display:block;width:7px;height:10px;border-radius:8px;background:#d7dbe0}
+.v11-memory-bars i:nth-child(2){height:15px}.v11-memory-bars i:nth-child(3){height:20px}.v11-memory-bars i:nth-child(4){height:25px}.v11-memory-bars i:nth-child(5){height:30px}
+.v11-memory-bars i.is-filled{background:#7767c6}
+.v11-card-score{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.v11-card-score strong{color:#6957bb;font-weight:700}
+.v11-card-center{text-align:center;margin:8px auto 17px}
+.v11-language{font-size:12px;color:#7c8880;letter-spacing:.13em;font-weight:650;margin:0 0 15px}
+.v11-term{font-size:clamp(34px,7vw,60px);line-height:1.23;letter-spacing:.01em;font-weight:700;color:var(--ink);margin:0 0 21px;overflow-wrap:anywhere}
+.v11-card-center>.graduation-tag{display:inline-block;margin:-10px auto 15px}
+.v11-reading-actions{display:flex;justify-content:center;gap:10px;flex-wrap:wrap}
+.v11-lite-btn{border:1px solid #e6e8e8;background:#fafafa;color:#6a6e73;padding:9px 14px;border-radius:11px;font-size:12px;font-weight:600;white-space:nowrap}
+.v11-reading{color:#6b59a9;margin-top:13px;font-size:16px;overflow-wrap:anywhere}
+.v11-answer{border-top:1px solid var(--line);padding:16px 3px 17px;margin:0 auto 4px;line-height:1.7}
+.v11-answer strong{display:block;font-size:17px}
+.v11-answer p{margin:6px 0}.v11-answer p.translation{font-size:14px;color:var(--muted)}
+.v11-answer .v11-lite-btn{margin-top:8px}
+.v11-answer-toggle{width:100%;border:1px solid #e2e6e4;border-radius:13px;padding:13px 14px;background:#fff;color:#534da4;font-size:13px;font-weight:700}
+.v11-answer-toggle span{margin-left:7px}
+/* Study metadata and card actions remain available, not a second prominent card. */
+.v11-study-details{margin:12px 0 0;padding:8px 2px 0;border-top:0}
+.v11-study-details summary{display:table;margin:0 auto;color:#83918b;font-size:11px}
+.v11-study-details[open]{border-top:1px solid #eef1ef}
+.v11-study-details[open] summary{margin:0 0 12px auto}
+.v11-study-detail-row{display:flex;justify-content:space-between;gap:12px;color:var(--muted);font-size:12px;margin:7px 0}
+.v11-study-detail-row strong{color:var(--ink);font-weight:650}
+.v11-study-detail-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap;margin-top:10px}
+.v11-quiet-btn{border:0;background:transparent;color:#5d756b;font-size:12px;padding:6px 4px}
+/* Equal visual weight: pastel tones for all four options, with Good only slightly stronger. */
+.v11-rating-buttons{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:0 0 13px}
+.v11-rating{border:0;border-radius:14px;min-height:69px;padding:10px 6px;font-weight:750;font-size:18px}
+.v11-rating span{display:block;font-weight:450;font-size:12px;line-height:1.4;margin-top:3px;opacity:.8}
+.v11-rating.again{background:#f8e9e7;color:#94514b}
+.v11-rating.hard{background:#f8efd3;color:#80652b}
+.v11-rating.good{background:#e7e2fa;color:#6550ae}
+.v11-rating.easy{background:#e4f0dc;color:#517d4d}
+/* Retain full library cards and reading data, remove duplicated status line. */
+.v11-library-card{padding:13px 15px;margin-bottom:8px}
+.v11-library-card .list-meaning{margin:8px 0 2px;line-height:1.55}
+.v11-library-card .mastery-line{margin-top:8px}
+.v11-library-card details{margin-top:8px;padding-top:7px}
+/* Library edit state: deliberately entered, deliberately exited, sticky compact toolbar. */
+.v11-library-edit-entry{margin:2px 0 15px}
+.v11-bulk-toolbar{position:sticky;top:8px;z-index:9;background:rgba(255,255,255,.97);backdrop-filter:blur(9px);border:1px solid var(--line);border-radius:15px;padding:13px 15px;margin:0 0 12px;box-shadow:0 5px 20px rgba(20,40,32,.08)}
+.v11-bulk-heading{display:flex;gap:8px 12px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.v11-bulk-heading strong{font-size:14px}
+.v11-bulk-heading .small{flex:1;min-width:155px}
+.v11-bulk-heading .outline{padding:7px 12px;font-size:12px}
+.v11-bulk-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.v11-bulk-actions .outline,.v11-bulk-actions .secondary,.v11-bulk-actions .primary{padding:8px 11px;font-size:12px;white-space:nowrap}
+.v11-bulk-choice{margin-left:auto;flex:1 1 185px;max-width:260px}
+.v11-bulk-choice .select-input{padding:8px 10px;border-radius:10px;font-size:12px}
+.v11-edit-table{background:#fff;border:1px solid var(--line);border-radius:15px;overflow:hidden;margin-bottom:14px}
+.v11-edit-row{display:grid;grid-template-columns:35px minmax(0,1fr) 105px 54px;gap:9px;align-items:center;padding:14px 15px;border-top:1px solid #eef1ed;font-size:13px}
+.v11-edit-row:first-child{border-top:0}
+.v11-edit-head{background:#fafbf9;font-size:11px;color:var(--muted);font-weight:700}
+.v11-edit-term{min-width:0}.v11-edit-term strong{display:block;overflow-wrap:anywhere;font-size:15px}.v11-edit-term .small{display:block;margin-top:4px}
+.v11-edit-mastery{font-variant-numeric:tabular-nums;font-weight:650}
+.v11-edit-language{color:var(--muted);font-size:12px}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
+@media(max-width:620px){
+ .v11-flashcard{padding:20px 17px 14px}
+ .v11-flat-stats{column-gap:12px;row-gap:14px}
+ .v11-rating-buttons{gap:7px}
+ .v11-rating{font-size:15px;min-height:60px}
+ .v11-bulk-toolbar{top:4px;padding:11px 12px}
+ .v11-bulk-choice{margin-left:0;max-width:none}
+ .v11-edit-row{grid-template-columns:28px minmax(0,1fr) 65px 30px;gap:5px;padding:12px 10px}
+ .v11-edit-term strong{font-size:13px}
+ .v11-edit-row .library-check{width:17px;height:17px}
+}
+@media(max-width:390px){.v11-flat-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.v11-term{font-size:clamp(34px,10vw,45px)}.v11-bulk-actions button{font-size:11px}}
