@@ -177,3 +177,11 @@
 
 /* Keep bulk options visually subordinate inside the existing pending-words card. */
 .setting-card .bulk-generation-panel{margin:16px 0 0;padding:16px 0 0;border:0;border-top:1px solid #e2e9e5;border-radius:0;box-shadow:none;background:transparent}
+
+/* v1.2.1: one-click bookmark beside mastery on both study cards. */
+.v121-card-top-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;min-width:0}
+.v121-card-bookmark{border:1px solid transparent;border-radius:10px;background:transparent;color:#61766d;font-size:24px;line-height:1;min-width:36px;min-height:36px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:4px}
+.v121-card-bookmark:hover,.v121-card-bookmark:focus-visible{background:#f1f5f2;border-color:#dce5de}
+.v121-card-bookmark.is-bookmarked{color:#ba8735}
+.v121-pos-tag{background:#f4f5f2;border-color:#e6ebe7;color:#63766c;font-size:11px;font-weight:550;overflow-wrap:anywhere;max-width:100%}
+@media(max-width:420px){.v121-card-top-actions{gap:6px}.v121-card-bookmark{min-width:34px;min-height:34px}}

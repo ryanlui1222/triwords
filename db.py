@@ -386,6 +386,10 @@ LIBRARY_SORTS={
     'repetitions_asc':'COALESCE(r.repetitions,0) ASC,v.created_at DESC,v.id ASC',
     'repetitions_desc':'COALESCE(r.repetitions,0) DESC,v.created_at DESC,v.id ASC',
     'priority':"CASE v.review_mode WHEN 'focus' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,v.created_at DESC,v.id ASC",
+    # Sort existing free-text part_of_speech globally, BEFORE pagination. Empty
+    # labels are always last; original spellings are preserved for editing.
+    'pos_asc':"CASE WHEN TRIM(COALESCE(v.part_of_speech,''))='' THEN 1 ELSE 0 END, LOWER(TRIM(v.part_of_speech)) COLLATE NOCASE ASC, v.sort_key ASC, v.id ASC",
+    'pos_desc':"CASE WHEN TRIM(COALESCE(v.part_of_speech,''))='' THEN 1 ELSE 0 END, LOWER(TRIM(v.part_of_speech)) COLLATE NOCASE DESC, v.sort_key ASC, v.id ASC",
 }
 
 def mastery_sort_expression():
